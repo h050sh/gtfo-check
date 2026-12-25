@@ -2134,7 +2134,7 @@ is_execish() {
         *.sh|*.bash|*.py|*.pl|*.rb|*.php|*.js|*.lua|*.so|*.so.*|*.service|*.timer|*.rules|*.conf|*.env) return 0 ;;
     esac
     [ -f "$1" ] && [ -x "$1" ] && return 0
-    [ -e "$1" ] || case "${1##*/}" in *.*) return 1 ;; *) return 0 ;; esac
+    [ -e "$1" ] || return 1
     return 1
 }
 
@@ -2592,6 +2592,11 @@ echo "$SUDO_OUTPUT" | grep -E '^\s+\(' | while IFS= read -r line; do
     for bin_path in $(echo "$line" | tr ',' ' ' | tr -s ' ' '\n' | grep '^/'); do
         b=$(basename "$bin_path")
         rest=${line#*"$bin_path"}; rest=${rest%%,*}; rest=$(printf '%s' "$rest" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        bn=$(norm_name "$b" is_sudo_exploitable) && b="$bn"
+        case "$b" in python*|perl|ruby|php|node|lua|bash|sh)
+            # "<interpreter> /fixed/script ..." runs that script, not anything you like
+            case "$rest" in /*) [ -f "${rest%% *}" ] && continue ;; esac ;;
+        esac
         if ! funcs=$(is_sudo_exploitable "$b"); then
             case "$b" in
                 sh|bash|rbash|dash|zsh|ksh|fish|csh|tcsh|ash|busybox)
@@ -2657,7 +2662,7 @@ if [ "$IS_ROOT" -eq 0 ] && [ -n "$SUDO_OUTPUT" ]; then
                 for tk in $sargs; do case "$tk" in /*) [ -f "$tk" ] && { sscript="$tk"; break; } ;; esac; done ;;
             esac
             if [ -z "$sscript" ]; then
-                is_sudo_exploitable "$sb" >/dev/null && continue
+                norm_name "$sb" is_sudo_exploitable >/dev/null && continue
                 case "$sb" in sh|bash|rbash|dash|zsh|ksh|fish|csh|tcsh|ash|busybox|ALL) continue ;; esac
             fi
             tgt=${sscript:-$st}
@@ -3261,7 +3266,7 @@ for cf in /etc/crontab /etc/anacrontab /etc/cron.d/*; do
                     wflag="   <- WRITABLE by you"
                 elif [ -w "$d" ]; then
                     wflag="   <- its directory is writable by you"
-                    CRON_DIRW="${CRON_DIRW}${rp}  (in $d)
+                    is_execish "$rp" && CRON_DIRW="${CRON_DIRW}${rp}  (in $d)
 "
                 fi
             fi
@@ -3525,7 +3530,7 @@ fi
 # keyword = value, keyword: value, and the quoted forms PHP and arrays use:
 # define('DB_PASSWORD', 'x')  /  'password' => 'x'
 CRED_KEYS="password|passwd|passphrase|pwd|secret|token|api[_-]?key|[a-z_-]*pass|credential|jwt[_-]?(secret|key)|signing[_-]?key|secret[_-]?key|access[_-]?key|encryption[_-]?key|hash[_-]?salt|auth[_-]?(token|key|pass)"
-CRED_RE="($CRED_KEYS)[\"']?[[:space:]]*([=:][[:space:]]*[^[:space:]#]|(,|=>)[[:space:]]*[\"'][^\"'])|requirepass[[:space:]]+[^[:space:]]|--password[= ][^[:space:]]|[a-z][a-z0-9+.-]*://[^:/@[:space:]\"']+:[^@/[:space:]\"']{3,}@|<[^>/]*(password|passwd|secret)[^>]*>[^<[:space:]]{3,}<|passw(or)?d[[:space:]]+(is|was)[[:space:]:=]+[^[:space:]]|(mysqli?_connect|new mysqli|new PDO|pg_connect|pymysql\.connect|psycopg2\.connect|mysql\.connector\.connect)[[:space:]]*\\([^)]*[\"'][^\"']+[\"']|^[[:space:]]*(createUser|rwcommunity|rocommunity|rwuser)[[:space:]]+[^[:space:]]+|:[[:space:]]*[\"'][A-Za-z0-9_.-]{2,32}:[^\"':[:space:]]{6,}[\"']"
+CRED_RE="($CRED_KEYS)[\"']?[[:space:]]*([=:][[:space:]]*[^[:space:]#]|(,|=>)[[:space:]]*[\"'][^\"'])|requirepass[[:space:]]+[^[:space:]]|--password[= ][^[:space:]]|[a-z][a-z0-9+.-]*://[^:/@[:space:]\"']+:[^@/[:space:]\"']{3,}@|<[^>/]*(password|passwd|secret)[^>]*>[^<[:space:]]{3,}<|passw(or)?d[[:space:]]+(is|was)[[:space:]:=]+[^[:space:]]|(mysqli?_connect|new mysqli|new PDO|pg_connect|pymysql\.connect|psycopg2\.connect|mysql\.connector\.connect)[[:space:]]*\\([^)]*[\"'][^\"']+[\"']|^[[:space:]]*(createUser|rwcommunity|rocommunity|rwuser)[[:space:]]+[^[:space:]]+|:[[:space:]]*[\"'][A-Za-z0-9_.-]{2,32}:[^\"':/[:space:]][^\"':[:space:]]{5,}[\"']"
 # NOPASSWD: is sudoers syntax, not a credential — without it every
 # "NOPASSWD:ALL" line matches CRED_RE via the "passwd" substring.
 NOISE_RE='^([0-9]+:)?[[:space:]]*(#|//|\*|;|--)|[=:][[:space:]]*["'"'"']?(true|false|null|none|disabled|enabled|yes|no|on|off|[0-9]{1,3})["'"'"']?[[:space:];,]*$|[=:][[:space:]]*\$[({]|[=:][[:space:]]*["'"'"']?/[A-Za-z0-9_./-]+["'"'"']?[[:space:];,]*$|example|changeme|placeholder|your_|xxxx|\$\{|<%=|REPLACE|NOPASSWD|PASSWD[[:space:]]*:[[:space:]]*(ALL|NONE)'
@@ -3709,7 +3714,8 @@ unit_is_root() {
 l1_priority() {
     # what root is running right now
     ps -eo user=,args= 2>/dev/null | awk '$1=="root" || $1=="0" { $1=""; print }' \
-        | grep -vE '^ *\[|gtfo-check|ps -eo|^ *(sudo|su|runuser|setpriv|gosu|sshd:)( |$)' | grep -vF -- "$SELF_NAME" | cut -c1-300 | sort -u \
+        | grep -vE '^ *\[|gtfo-check|ps -eo|^ *(sudo|su|runuser|setpriv|gosu|sshd:)( |$)' | grep -vF -- "$SELF_NAME" \
+        | awk '{ if (length($0) > 300) { $0 = substr($0, 1, 300); sub(/ [^ ]*$/, "") } print }' | sort -u \
         | awk "$ABS_AWK" | awk -F'\t' '{print $1 "\tc\trunning root process:" $2}'
 
     # commands sudo lets you run
@@ -3771,7 +3777,9 @@ l1_targets() {
         /etc/ssh/sshd_config /etc/logrotate.conf /etc/ld.so.conf /etc/ld.so.preload /etc/doas.conf \
         /etc/inittab /etc/exports /etc/fstab /etc/login.defs /etc/security/pam_env.conf /etc/aliases \
         /root/.bashrc /root/.profile /root/.bash_profile /root/.ssh/authorized_keys; do
-        { [ -e "$f" ] || [ "$f" = /root/.ssh/authorized_keys ]; } && printf '%s\tx\tread or run by root (%s)\n' "$f" "$f"
+        fk=f
+        case "$f" in /etc/rc.local|/etc/profile|/etc/bash.bashrc|/etc/zsh/*|/root/.bashrc|/root/.profile|/root/.bash_profile) fk=x ;; esac
+        { [ -e "$f" ] || [ "$f" = /root/.ssh/authorized_keys ]; } && printf '%s\t%s\tread or run by root (%s)\n' "$f" "$fk" "$f"
     done
 
     # commands named inside configuration that root acts on
@@ -3887,6 +3895,7 @@ scan_script() {
             /dev|/proc|/sys|/tmp|/var/tmp|/dev/shm|/etc|/var|/usr|/home|/root|/opt|/srv|/run|/var/log|/var/run|/var/lib) continue ;;
         esac
         [ "$p" = "$s" ] && continue
+        case "$p" in *[-_.]) continue ;; esac
         if [ -S "$p" ]; then
             [ -w "$p" ] && SOCKS_EXTRA="${SOCKS_EXTRA}$p
 "
@@ -4992,9 +5001,13 @@ The auth value is base64 of user:password." "cat $dc"
 fi
 
 # ============================ MAIL =================================
+MAIL_SEEN=" "
 for mf in /var/mail/* /var/spool/mail/*; do
     [ -f "$mf" ] && [ -r "$mf" ] && [ -s "$mf" ] || continue
     [ -L "$mf" ] && continue
+    mreal=$(readlink -f "$mf" 2>/dev/null)
+    case "$MAIL_SEEN" in *" $mreal "*) continue ;; esac
+    MAIL_SEEN="${MAIL_SEEN}$mreal "
     msub=$(grep -aE '^(Subject|From|To):' "$mf" 2>/dev/null | head -8 | cut -c1-120)
     mkey=$(grep -aniE 'passw|credential|login|secret|token|ssh|key|temporary|reset' "$mf" 2>/dev/null | grep -avE '^[0-9]+:(Received|Message-ID|X-|DKIM|Content-|MIME)' | head -5 | cut -c1-160)
     msev=MED; [ -n "$mkey" ] && msev=HIGH
@@ -5270,7 +5283,9 @@ documents, then the rest. Shell start-up files come last." \
 Commands another user typed: passwords on command lines, hosts they log in to, how jobs are run." "cat $of"
                 continue ;;
         esac
-        oh=$(grep -inE "$CRED_RE" "$of" 2>/dev/null | grep -vEi "$NOISE_RE" | head -4 | cut -c1-170)
+        printf '%s\n' "$CRED_FILES" | grep -qxF -- "$of" && continue
+        case "$of" in *.py|*.sh|*.js|*.php|*.rb|*.pl|*.go|*.java|*.ts|*.sage|*.c) ohre="$CODE_CRED_RE" ;; *) ohre="$CRED_RE" ;; esac
+        oh=$(grep -inE "$ohre" "$of" 2>/dev/null | grep -vEi "$NOISE_RE" | head -4 | cut -c1-170)
         [ -n "$oh" ] || continue
         OH_N=$((OH_N + 1))
         add_finding HIGH "Credentials in another user's file: $of" \
@@ -5391,7 +5406,7 @@ authentication or unpatched because nobody outside can reach them."
 application's own account before root."; phint="mysql -h 127.0.0.1 -P 3306 -u <user> -p
 mysql -h 127.0.0.1 -u <user> -p -e 'select user,host,authentication_string from mysql.user;'" ;;
         5432) psev=MED; pwhy="Internal database. Use credentials found in configs or process arguments."; phint="psql -h 127.0.0.1 -U <user> -W" ;;
-        6379) psev=HIGH; pwhy="Redis is usually unauthenticated and can write files as the account it runs as."; phint="redis-cli -h 127.0.0.1 INFO
+        6379) psev=HIGH; pwhy="Redis can write files as the account it runs as. $(if grep -qsE '^[[:space:]]*requirepass[[:space:]]' /etc/redis/*.conf 2>/dev/null; then printf 'requirepass is set in the readable config, so the password is there.'; else printf 'It is often left without a password.'; fi)"; phint="redis-cli -h 127.0.0.1 INFO
 redis-cli -h 127.0.0.1 CONFIG GET dir" ;;
         27017) psev=MED; pwhy="Internal database, often without authentication."; phint="mongosh 127.0.0.1:27017 --eval 'db.adminCommand({listDatabases:1})' 2>/dev/null || mongo 127.0.0.1:27017" ;;
         11211) psev=MED; phint="printf 'stats\r\n' | nc 127.0.0.1 11211" ;;
@@ -5410,7 +5425,9 @@ docker -H tcp://127.0.0.1:$port ps" ;;
         continue
     fi
     PORT_N=$((PORT_N + 1))
-    add_finding "$psev" "${pname:-Unidentified service} on 127.0.0.1:$port, running as $pown" \
+    ptitle="${pname:-Unidentified service}"
+    [ -n "$pproc" ] && [ -n "$pname" ] && case "$port" in 3306|5432|6379|27017|11211|22|25|631) ;; *) ptitle="Service (port usually $pname)" ;; esac
+    add_finding "$psev" "$ptitle on 127.0.0.1:$port, running as $pown" \
         "$pline
 $pwhy" "$phint"
 done <<< "$LISTEN"
