@@ -11,6 +11,8 @@ chmod +x gtfo-check.sh
 ./gtfo-check.sh
 ```
 
+Options: `-v` adds recon context, `--no-color` disables colors, `--watch[=N]` also watches the process list for N seconds (default 60). `LHOST` / `LPORT` set the address used in suggested commands.
+
 ## What it scans
 
 ### GTFOBins checks
@@ -39,6 +41,12 @@ chmod +x gtfo-check.sh
 | Internal services | Listening ports, root processes |
 | Writable /etc | Interesting writable files in `/etc` (passwd, shadow, sudoers, profile, ld.so.preload, etc.) |
 | Filesystem mounts | Missing `nosuid`/`noexec`, unmounted fstab partitions |
+| Custom cron jobs | Every system cron line that is not a stock `run-parts`/`anacron` entry, how often it runs, and whether the script or its directory is writable |
+| User crontab | Scripts in your own `crontab -l` that you can modify, and the paths they touch |
+| Root in user space | Root-owned files inside directories you own, and recent root-owned files in `/tmp` |
+| Root-run scanners | chkrootkit (version check for CVE-2014-0476), rkhunter, lynis and similar tools that are not in GTFOBins |
+| Anomalies | Entries under `/` that are non-standard or not owned by root, port knocking (`knockd`) |
+| Process watch | Opt-in with `--watch[=N]`: root processes that start during N seconds (hidden cron jobs) |
 
 ## Output
 

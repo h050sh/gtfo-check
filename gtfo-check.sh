@@ -1830,10 +1830,14 @@ zypper x' ;;
 LHOST="${LHOST:-10.10.14.1}"
 LPORT="${LPORT:-4444}"
 VERBOSE=0
+WATCH=0
 
 for arg in "$@"; do
     case "$arg" in
         -v|--verbose) VERBOSE=1 ;;
+        --watch)      WATCH=60 ;;
+        --watch=*)    WATCH=${arg#--watch=}
+                      case "$WATCH" in ''|*[!0-9]*) echo "--watch needs a number of seconds" >&2; exit 2 ;; esac ;;
         --no-color)   RED=''; GREEN=''; YELLOW=''; CYAN=''; BOLD=''; NC='' ;;
         -h|--help)
             cat <<'USAGE'
@@ -1843,6 +1847,8 @@ Usage: gtfo-check.sh [options]
 
   -v, --verbose   Also print recon context (kernel, mounts, root procs, all caps)
       --no-color  Disable ANSI colors (for piping to a file)
+      --watch[=N] Also watch the process list for N seconds (default 60) and
+                  report root processes that start meanwhile (cron jobs etc.)
   -h, --help      Show this help
 
 Environment:
@@ -2040,6 +2046,16 @@ pkg_owner() {
         dpkg)   printf '%s' "$PKG_MAP" | grep -F -- ": $1" | head -1 | cut -d: -f1 ;;
         rpm)    rpm -qf "$1" 2>/dev/null | grep -vi 'not owned' ;;
         pacman) pacman -Qo "$1" 2>/dev/null | awk '{print $5}' ;;
+    esac
+}
+
+# is_packaged PATH -> true when a package owns the file (so it is stock)
+is_packaged() {
+    case "$PKG_MGR" in
+        dpkg)   dpkg -S "$1" >/dev/null 2>&1 ;;
+        rpm)    rpm -qf "$1" >/dev/null 2>&1 ;;
+        pacman) pacman -Qo "$1" >/dev/null 2>&1 ;;
+        *)      return 1 ;;
     esac
 }
 
@@ -2257,13 +2273,14 @@ if [ -n "$SUDO_NP_CMDS" ]; then
 fi
 
 # Report the NOPASSWD rules on their own; "= ALL" is already covered as CRIT.
-if [ -n "$SUDO_NP_CMDS" ] && [ "$SUDO_NP_CMDS" != "ALL" ]; then
+# As uid 0 neither of these is news: sudo adds nothing you do not have.
+if [ "$IS_ROOT" -eq 0 ] && [ -n "$SUDO_NP_CMDS" ] && [ "$SUDO_NP_CMDS" != "ALL" ]; then
     add_finding HIGH "Sudo NOPASSWD rules (no password required)" \
         "$(printf '%s\n' "$SUDO_NP_CMDS" | cap_list 12)" \
         "sudo -l"
 fi
 
-if echo "$SUDO_OUTPUT" | grep -qE '\(ALL(\s*:\s*ALL)?\)\s*(NOPASSWD:\s*)?ALL'; then
+if [ "$IS_ROOT" -eq 0 ] && echo "$SUDO_OUTPUT" | grep -qE '\(ALL(\s*:\s*ALL)?\)\s*(NOPASSWD:\s*)?ALL'; then
     add_finding CRIT "sudo: full ALL=(ALL) ALL access" \
         "$(echo "$SUDO_OUTPUT" | grep -E '\(ALL' | head -3)" \
         "sudo su -"
@@ -2759,7 +2776,7 @@ done
 fi
 
 # =============================== NFS ===============================
-if [ -r /etc/exports ] && grep -q "no_root_squash" /etc/exports 2>/dev/null; then
+if [ -r /etc/exports ] && grep -v '^\s*#' /etc/exports 2>/dev/null | grep -q "no_root_squash"; then
     SHARE=$(grep "no_root_squash" /etc/exports | grep -v '^\s*#' | awk '{print $1}' | head -1)
     add_finding CRIT "NFS export with no_root_squash: $SHARE" \
         "$(grep 'no_root_squash' /etc/exports | grep -v '^\s*#')" \
@@ -2770,6 +2787,296 @@ cp /bin/bash /mnt/nfs/rootbash
 chmod +s /mnt/nfs/rootbash
 # ---- back on the target ----
 $SHARE/rootbash -p"
+fi
+
+# ================== CUSTOM CRON JOBS / USER CRONTAB ================
+# Everything in this block only reads. It lists what runs, who owns it and
+# whether you can modify it; what to do with that is left to the operator.
+
+# Paths named on a cron line -> existing regular files, one per line.
+cron_line_files() {
+    local p rp
+    for p in $(printf '%s\n' "$1" | tr ' \t;|&()<>"'"'" '\n' | grep '^/'); do
+        rp=$(readlink -f "$p" 2>/dev/null) || continue
+        [ -f "$rp" ] || continue
+        case "$rp" in /dev/*|/proc/*|/sys/*) continue ;; esac
+        printf '%s\n' "$rp"
+    done | sort -u
+}
+
+CRON_LINE_RE='^[[:space:]]*(#|$)|^[[:space:]]*[A-Za-z_]+[[:space:]]*='
+
+# System crontabs: anything that is not a stock run-parts/anacron line was put
+# there by an admin, and is the most likely place for a root job you can reach.
+CRON_CUSTOM=""
+CRON_FREQUENT=0
+CRON_DIRW=""
+for cf in /etc/crontab /etc/anacrontab /etc/cron.d/*; do
+    [ -f "$cf" ] && [ -r "$cf" ] || continue
+    case "$cf" in /etc/cron.d/*) is_packaged "$cf" && continue ;; esac
+    while IFS= read -r line; do
+        case "$line" in *run-parts*|*anacron*) continue ;; esac
+        note=""
+        case "${line%%[[:space:]]*}" in
+            '*'|'*/'*) note="   <- runs every few minutes"; CRON_FREQUENT=1 ;;
+            @reboot)   note="   <- runs at boot" ;;
+        esac
+        CRON_CUSTOM="${CRON_CUSTOM}${cf}: ${line}${note}
+"
+        while IFS= read -r rp; do
+            [ -n "$rp" ] || continue
+            wflag=""
+            if [ "$IS_ROOT" -eq 0 ]; then
+                d=$(dirname "$rp")
+                if [ -w "$rp" ]; then
+                    wflag="   <- WRITABLE by you"
+                elif [ -w "$d" ]; then
+                    wflag="   <- its directory is writable by you"
+                    CRON_DIRW="${CRON_DIRW}${rp}  (in $d)
+"
+                fi
+            fi
+            CRON_CUSTOM="${CRON_CUSTOM}    $(ls -ld "$rp" 2>/dev/null)${wflag}
+"
+        done <<< "$(cron_line_files "$line")"
+    done < <(grep -vE "$CRON_LINE_RE" "$cf" 2>/dev/null)
+done
+if [ -n "$CRON_CUSTOM" ]; then
+    CSEV=MED
+    [ "$CRON_FREQUENT" -eq 1 ] && CSEV=HIGH
+    add_finding "$CSEV" "Non-default system cron jobs (not run-parts/anacron)" \
+        "$(printf '%s' "$CRON_CUSTOM" | grep -v '^$' | head -30)
+Read each script: what does it run, and on which files and directories?" \
+        "cat /etc/crontab
+ls -la /etc/cron.d/"
+fi
+CRON_DIRW=$(printf '%s' "$CRON_DIRW" | grep -v '^$' | sort -u)
+if [ -n "$CRON_DIRW" ]; then
+    add_finding CRIT "Cron-run script sits in a directory you can write" \
+        "$(printf '%s\n' "$CRON_DIRW" | cap_list 8)
+The file itself is read-only for you, but write access to its directory
+lets the file be replaced." \
+        "ls -ld $(dirname "$(printf '%s\n' "$CRON_DIRW" | head -1 | awk '{print $1}')")"
+fi
+
+# The current user's own crontab. A job that runs as you is not root by
+# itself, but root tools (scanners, backup jobs) may act on what it touches.
+if [ "$IS_ROOT" -eq 0 ]; then
+    UCRON=$(crontab -l 2>/dev/null | grep -vE "$CRON_LINE_RE")
+    if [ -n "$UCRON" ]; then
+        UCRON_DETAIL=""
+        UCRON_W=0
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            UCRON_DETAIL="${UCRON_DETAIL}${line}
+"
+            while IFS= read -r rp; do
+                [ -n "$rp" ] || continue
+                if [ -w "$rp" ]; then
+                    UCRON_W=1
+                    UCRON_DETAIL="${UCRON_DETAIL}    $(ls -ld "$rp" 2>/dev/null)   <- WRITABLE by you
+"
+                    # Paths the script itself references: where its effects land.
+                    while IFS= read -r tp; do
+                        [ -n "$tp" ] && [ -e "$tp" ] || continue
+                        UCRON_DETAIL="${UCRON_DETAIL}      touches: $(ls -ld "$tp" 2>/dev/null)
+"
+                    done <<< "$(grep -oE '/[A-Za-z0-9._/-]+' "$rp" 2>/dev/null \
+                        | grep -vE '^/(bin|sbin|usr|lib|lib64|dev|proc|sys)(/|$)' | sort -u | head -8)"
+                else
+                    UCRON_DETAIL="${UCRON_DETAIL}    $(ls -ld "$rp" 2>/dev/null)
+"
+                fi
+            done <<< "$(cron_line_files "$line")"
+        done <<< "$UCRON"
+        if [ "$UCRON_W" -eq 1 ]; then
+            add_finding MED "Your crontab runs scripts you can modify" \
+                "$(printf '%s' "$UCRON_DETAIL" | grep -v '^$' | head -30)
+Runs as $ME, so not root on its own. Check whether a root process acts on
+the files or directories these scripts touch." \
+                "crontab -l"
+        else
+            add_finding INFO "Your crontab has entries" \
+                "$(printf '%s' "$UCRON_DETAIL" | grep -v '^$' | head -20)" \
+                "crontab -l"
+        fi
+    fi
+fi
+
+# ================== ROOT WRITING INTO USER SPACE ===================
+# A root-owned file inside a directory you own means a root process (cron
+# job, service, scanner) works in space you control.
+if [ "$IS_ROOT" -eq 0 ]; then
+    MYDIRS=$( { [ -d "$HOME" ] && printf '%s\n' "$HOME"
+        timeout 10 find / /opt /srv /var /var/www -xdev -mindepth 1 -maxdepth 2 -type d -user "$ME" \
+            -not -path '/tmp/*' -not -path '/var/tmp/*' -not -path '/home/*' \
+            -not -path '/run/*' -not -path '/dev/*' 2>/dev/null; } | sort -u)
+    ROOT_IN_MINE=$(printf '%s\n' "$MYDIRS" | while IFS= read -r d; do
+        [ -n "$d" ] && [ -d "$d" ] || continue
+        timeout 10 find "$d" -xdev -maxdepth 4 -user root -type f \
+            -not -path '*/.cache/*' -not -path '*/node_modules/*' \
+            -exec ls -ld {} + 2>/dev/null
+    done | sort -u | head -20)
+    if [ -n "$ROOT_IN_MINE" ]; then
+        add_finding MED "Root-owned files inside directories you own" \
+            "$(printf '%s\n' "$ROOT_IN_MINE" | cap_list 10)
+Something running as root writes here. Find out what, and how often
+(compare timestamps, or re-run with --watch)." \
+            "ls -la --time-style=full-iso $(dirname "$(printf '%s\n' "$ROOT_IN_MINE" | head -1 | awk '{print $NF}')")"
+    fi
+
+    ROOT_IN_TMP=$(timeout 10 find /tmp /var/tmp /dev/shm -xdev -maxdepth 2 -user root -type f -mmin -1440 \
+        -not -path '*/systemd-private-*' -not -path '*/snap*' -not -path '*/.X11-unix/*' \
+        -exec ls -ld {} + 2>/dev/null | head -15)
+    if [ -n "$ROOT_IN_TMP" ]; then
+        add_finding INFO "Root-owned files written to /tmp in the last 24h" \
+            "$(printf '%s\n' "$ROOT_IN_TMP" | cap_list 8)
+A root process using a world-writable directory; see what creates these." \
+            "ls -la --time-style=full-iso /tmp /var/tmp /dev/shm"
+    fi
+fi
+
+# ============== ROOT-RUN SCANNERS WITH KNOWN FLAWS =================
+# Software that is not in GTFOBins but runs as root from cron.
+CHK_BIN=$(command -v chkrootkit 2>/dev/null)
+if [ -z "$CHK_BIN" ]; then
+    for c in /usr/sbin/chkrootkit /usr/local/sbin/chkrootkit /usr/local/bin/chkrootkit \
+        /usr/lib/chkrootkit/chkrootkit /usr/local/chkrootkit/chkrootkit /opt/chkrootkit*/chkrootkit; do
+        [ -f "$c" ] && { CHK_BIN="$c"; break; }
+    done
+fi
+CHK_CRON=$(grep -rlsE 'chkrootkit' /etc/crontab /etc/cron.d /etc/cron.hourly /etc/cron.daily \
+    /etc/cron.weekly /etc/cron.monthly /etc/systemd/system 2>/dev/null | head -5)
+# Report files left behind by a run (the bracket keeps this script itself
+# from matching its own pattern).
+CHK_OUT=$(timeout 10 find "$HOME" /tmp /var/tmp /opt /srv /var/log -xdev -maxdepth 3 -type f \
+    -size -300k -readable 2>/dev/null | head -400 | tr '\n' '\0' \
+    | xargs -0 -r grep -lsI -m1 -E 'ROOTDIR[ ]is|Checking `(amd|chsh|cron)' 2>/dev/null | head -5)
+if [ -n "$CHK_BIN" ] || [ -n "$CHK_CRON" ] || [ -n "$CHK_OUT" ]; then
+    CHK_VER=""
+    if [ -n "$CHK_BIN" ] && [ -r "$CHK_BIN" ]; then
+        CHK_VER=$(grep -m1 -oE "CHKROOTKIT_VERSION=['\"]?[0-9]+\.[0-9]+[a-z]?" "$CHK_BIN" 2>/dev/null \
+            | grep -oE '[0-9]+\.[0-9]+[a-z]?')
+    fi
+    CHK_DETAIL="binary:  ${CHK_BIN:-(not visible to you)}
+version: ${CHK_VER:-(unknown)}
+cron:    ${CHK_CRON:-(no reference in the crontabs you can read)}"
+    [ -n "$CHK_OUT" ] && CHK_DETAIL="${CHK_DETAIL}
+output found in:
+$(printf '%s\n' "$CHK_OUT" | sed 's/^/  /')"
+    if [ -e /tmp/update ]; then
+        CHK_DETAIL="${CHK_DETAIL}
+/tmp/update exists: $(ls -ld /tmp/update 2>/dev/null)"
+    else
+        CHK_DETAIL="${CHK_DETAIL}
+/tmp/update does not exist"
+    fi
+    CHK_CMDS="chkrootkit -V 2>&1
+grep -rn chkrootkit /etc/cron* 2>/dev/null
+ls -la /tmp/update
+mount | grep -E ' /tmp '
+searchsploit chkrootkit"
+    if [ -n "$CHK_VER" ] && ! ver_lt "$CHK_VER" "0.50"; then
+        add_finding INFO "chkrootkit $CHK_VER is installed (not in the CVE-2014-0476 range)" \
+            "$CHK_DETAIL" "$CHK_CMDS"
+    elif [ -n "$CHK_VER" ]; then
+        add_finding HIGH "chkrootkit $CHK_VER is older than 0.50 (CVE-2014-0476)" \
+            "$CHK_DETAIL
+Versions before 0.50 execute the file /tmp/update as root on every run." \
+            "$CHK_CMDS"
+    else
+        add_finding MED "chkrootkit is in use, version unknown (check CVE-2014-0476)" \
+            "$CHK_DETAIL
+Versions before 0.50 execute the file /tmp/update as root on every run." \
+            "$CHK_CMDS"
+    fi
+fi
+
+SCANNERS=""
+for t in rkhunter lynis tiger aide tripwire clamscan logwatch; do
+    tb=$(command -v "$t" 2>/dev/null) || continue
+    tv=$("$t" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)
+    SCANNERS="${SCANNERS}${tb}  ${tv:+version $tv}
+"
+done
+if [ -n "$SCANNERS" ]; then
+    add_finding INFO "Maintenance/security tools that usually run as root from cron" \
+        "$(printf '%s' "$SCANNERS" | grep -v '^$' | cap_list 8)
+Not in GTFOBins. Check each version against known CVEs." \
+        "grep -rnE 'rkhunter|lynis|tiger|aide|tripwire|clamscan|logwatch' /etc/cron* 2>/dev/null
+searchsploit rkhunter"
+fi
+
+# =========================== ANOMALIES =============================
+# / belongs to root. Anything there owned by someone else was put there on
+# purpose and is usually part of the intended path.
+ROOT_ODD=$(find / -mindepth 1 -maxdepth 1 ! -user root -exec ls -ld {} + 2>/dev/null)
+if [ -n "$ROOT_ODD" ]; then
+    add_finding MED "Entries directly under / not owned by root" \
+        "$(printf '%s\n' "$ROOT_ODD" | cap_list 10)" \
+        "ls -la /"
+fi
+
+ROOT_NONSTD=""
+for e in /* /.[!.]*; do
+    [ -e "$e" ] || continue
+    case "${e#/}" in
+        bin|boot|dev|etc|home|lib|lib32|lib64|libx32|lost+found|media|mnt|opt|proc|root|run\
+        |sbin|snap|srv|sys|tmp|usr|var|cdrom|swapfile|swap.img|initrd.img*|vmlinuz*\
+        |bin.usr-is-merged|sbin.usr-is-merged|lib.usr-is-merged|.dockerenv|.autorelabel) continue ;;
+    esac
+    ROOT_NONSTD="${ROOT_NONSTD}$(ls -ld "$e" 2>/dev/null)
+"
+done
+if [ -n "$ROOT_NONSTD" ]; then
+    add_finding INFO "Non-standard entries directly under /" \
+        "$(printf '%s' "$ROOT_NONSTD" | grep -v '^$' | cap_list 10)" \
+        "ls -la /"
+fi
+
+# Port knocking explains "the port is filtered from outside" situations.
+KNOCK_CONF=""
+for kc in /etc/knockd.conf /etc/knockd/knockd.conf; do
+    [ -e "$kc" ] && { KNOCK_CONF="$kc"; break; }
+done
+if [ -n "$KNOCK_CONF" ] || command -v knockd >/dev/null 2>&1 \
+    || ps -eo args= 2>/dev/null | grep -q '[k]nockd'; then
+    if [ -n "$KNOCK_CONF" ] && [ -r "$KNOCK_CONF" ]; then
+        KNOCK_DETAIL=$(grep -iE '^\[|sequence|command|seq_timeout' "$KNOCK_CONF" 2>/dev/null | head -20)
+    else
+        KNOCK_DETAIL="${KNOCK_CONF:-no config file found} (not readable by you)"
+    fi
+    add_finding MED "Port knocking (knockd) is set up on this host" \
+        "$KNOCK_DETAIL
+Services may be hidden behind a knock sequence; the commands knockd runs
+on a knock are run as root." \
+        "cat ${KNOCK_CONF:-/etc/knockd.conf}
+cat /etc/default/knockd 2>/dev/null"
+fi
+
+# ====================== PROCESS WATCH (opt-in) =====================
+# Files appearing on a schedule mean a root job you cannot see in any
+# crontab. Polling the process list is the read-only way to catch it.
+if [ "$WATCH" -gt 0 ]; then
+    echo "watching the process list for ${WATCH}s ..." >&2
+    ps_root() {
+        ps -eo user=,args= 2>/dev/null | awk '$1=="root"' \
+            | grep -vE '\]$|<defunct>$|ps -eo|gtfo-check|sleep [0-9.]+$' | cut -c1-200 | sort -u
+    }
+    PS_BASE=$(ps_root)
+    PS_SEEN=""
+    WATCH_END=$(( $(date +%s) + WATCH ))
+    while [ "$(date +%s)" -lt "$WATCH_END" ]; do
+        PS_SEEN=$(printf '%s\n%s\n' "$PS_SEEN" "$(ps_root)" | sort -u)
+        sleep 0.5 2>/dev/null || sleep 1
+    done
+    PS_NEW=$(printf '%s\n' "$PS_SEEN" | grep -v '^$' | grep -vxF -- "$PS_BASE")
+    if [ -n "$PS_NEW" ]; then
+        add_finding MED "Root processes that started during the ${WATCH}s watch" \
+            "$(printf '%s\n' "$PS_NEW" | cap_list 15)
+Scheduled root activity. Processes shorter than half a second can be missed." \
+            ""
+    fi
 fi
 
 # ======================== WRITABLE FILES ===========================
@@ -2807,13 +3114,23 @@ PS_CREDS=$(ps -eo user=,args= 2>/dev/null \
     "$(printf '%s\n' "$PS_CREDS" | cut -c1-150 | cap_list 8)" \
     "ps -eo user=,args= | grep -iE 'passw|secret|token'"
 
+# Decide by content, not by name: a name match on *key* reports
+# authorized_keys as a private key and misses keys with unusual names.
 for keydir in /home/*/.ssh /root/.ssh; do
     [ -d "$keydir" ] || continue
-    for keyfile in "$keydir"/id_* "$keydir"/*key*; do
+    for keyfile in "$keydir"/*; do
         [ -f "$keyfile" ] && [ -r "$keyfile" ] || continue
-        case "$keyfile" in *.pub) continue ;; esac
+        head -c 300 "$keyfile" 2>/dev/null | grep -q 'PRIVATE KEY' || continue
         kuser=$(echo "$keyfile" | awk -F/ '{print $3}')
         [ "$kuser" = ".ssh" ] && kuser=root
+        kowner=$(stat -c '%U' "$keyfile" 2>/dev/null)
+        if [ "$kowner" = "$ME" ] && [ "$IS_ROOT" -eq 0 ]; then
+            # Your own key is not an escalation, but it may open other hosts.
+            add_finding INFO "Your own SSH private key: $keyfile" \
+                "Check where else this key is accepted" \
+                "cat ${keydir}/known_hosts 2>/dev/null"
+            continue
+        fi
         add_finding CRIT "Readable SSH private key: $keyfile" \
             "Owner: $(stat -c '%U:%G' "$keyfile" 2>/dev/null)" \
             "cp $keyfile /tmp/k && chmod 600 /tmp/k
