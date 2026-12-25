@@ -41,6 +41,8 @@ Options: `-v` adds recon context, `--no-color` disables colors, `--watch[=N]` al
 | Files and disks | `/etc/passwd`, `/etc/shadow` and copies, writable directories, block devices and device nodes outside `/dev`, fstab user mounts, NFS exports |
 | Cron and schedules | Non-default cron jobs, the user's own crontab, root-owned files in directories you own, opt-in process watch (`--watch[=N]`) |
 | Context | Custom services and programs not from packages, web server sites, containers and Kubernetes tokens, anomalies under `/`, port knocking |
+| Known products | Credentials and risky settings in the config of common software: Passbolt, Cacti, Drupal, Joomla, MediaWiki, Mosquitto, Logstash, kubelet, Vault, MongoDB, Redis, rsync, Tomcat, Grafana, Zabbix, LDAP clients, IPsec, OpenVPN, Ansible, Docker, PostgreSQL, MySQL, Samba, FTP, Jenkins, git servers, docker-compose |
+| Group access | Files you can read although they are not world-readable, files guarded by groups you are not in, D-Bus policies added by hand, writable name-resolution files |
 
 ## Output
 

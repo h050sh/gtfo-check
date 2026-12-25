@@ -1869,6 +1869,14 @@ ME=$(id -un 2>/dev/null || whoami 2>/dev/null)
 MY_GROUPS=$(id -Gn 2>/dev/null)
 MY_UID=$(id -u 2>/dev/null)
 
+# The scan takes a while; look at the process list several times along the way
+# so that a job which runs for a few seconds is still seen.
+PS_SNAPS=""
+ps_snap() {
+    PS_SNAPS=$(printf '%s\n%s\n' "$PS_SNAPS" "$(ps -eo user=,args= 2>/dev/null | cut -c1-400)" | awk 'NF && !seen[$0]++')
+}
+ps_snap
+
 # Running as root: every writable-path check trivially matches and buries the
 # output in noise. Report only what is useful for looting/pivoting instead.
 IS_ROOT=0
@@ -1985,7 +1993,7 @@ searchsploit CVE-2021-4034" ;;
             v=$("$file" --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(p[0-9]+)?' | head -1)
             [ -n "$v" ] || return 0
             # newer flaws first: they hit current distributions
-            if ! ver_lt "$v" "1.9.14" && ver_lt "$v" "1.9.17p1" && ! pkg_fixed sudo CVE-2025-32463; then
+            if ! ver_lt "$v" "1.9.14" && ver_lt "$v" "1.9.17p1" && { [ -z "$(pkg_owner "$file")" ] || ! pkg_fixed sudo CVE-2025-32463; }; then
                 add_finding HIGH "sudo $v is in the CVE-2025-32463 range (chroot option, 1.9.14 to 1.9.17)" \
                     "$file
 Any local user can become root through sudo -R with a crafted nsswitch.conf; no sudo rule is needed.
@@ -1994,7 +2002,15 @@ Fixed in 1.9.17p1. Backports may have patched this build, so check the package v
 dpkg -l sudo 2>/dev/null || rpm -q sudo 2>/dev/null"
             fi
             ver_lt "$v" "1.9.5p2" || return 0
-            pkg_fixed sudo CVE-2021-3156 && return 0
+            if ! ver_lt "$v" "1.8.8" && ver_lt "$v" "1.9.17p1" && { [ -z "$(pkg_owner "$file")" ] || ! pkg_fixed sudo CVE-2025-32462; }; then
+                add_finding MED "sudo $v is in the CVE-2025-32462 range (host option, 1.8.8 to 1.9.17)" \
+                    "$file
+sudo -h <host> makes rules written for another host apply here. It only matters when sudoers
+has a rule limited to a host name other than ALL or this machine." \
+                    "$file --version | head -1
+grep -rnE '^[^#].*[[:space:]][A-Za-z0-9_.-]+[[:space:]]*=' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -v 'ALL[[:space:]]*='"
+            fi
+            [ -n "$(pkg_owner "$file")" ] && pkg_fixed sudo CVE-2021-3156 && return 0
             add_finding HIGH "sudo $v is older than the Baron Samedit fix (CVE-2021-3156)" \
                 "$file
 Heap overflow in sudoedit reachable by any local user, no sudo rule needed.
@@ -2229,8 +2245,18 @@ elf_notes() {
         done <<< "$(printf '%s\n' "$dyn" | grep '(NEEDED)' | sed -E 's/.*\[(.*)\].*/\1/')"
     fi
     strs=$( { strings -n 3 "$f" 2>/dev/null || grep -aoE '[[:print:]]{3,}' "$f" 2>/dev/null; } | head -5000)
+    if printf '%s\n' "$strs" | grep -qxE 'strcpy|strcat|sprintf|gets|scanf|__isoc99_scanf|vsprintf'; then
+        printf 'uses unbounded copy functions (%s)%s\n' \
+            "$(printf '%s\n' "$strs" | grep -xE 'strcpy|strcat|sprintf|gets|scanf|__isoc99_scanf|vsprintf' | sort -u | tr '\n' ' ')" \
+            "$(printf '%s\n' "$strs" | grep -q '__stack_chk_fail' || printf ' and has no stack protector')"
+    fi
     if printf '%s\n' "$strs" | grep -qxE 'system|popen|execlp|execvp|execvpe'; then
-        cmds=$(printf '%s\n' "$strs" | grep -E '^(tar|gzip|gunzip|zip|unzip|cat|cp|mv|rm|ls|ps|id|date|echo|curl|wget|chmod|chown|mkdir|find|grep|awk|sed|sh|bash|python[0-9.]*|perl|service|systemctl|ifconfig|ip|ping|mount|umount|rsync|scp|ssh|mail|sendmail|logger|touch|kill|pkill|whoami|hostname|df|du|netstat|ss|uname|tail|head|sort|wc|tee|crontab|apt|apt-get|dpkg|yum|mysql|mysqldump|psql|pg_dump|openssl|docker|git)( |$)' | head -5)
+        # every string that starts with a word found through PATH is a command it may run
+        cmds=$(printf '%s\n' "$strs" | grep -E '^[a-z][a-z0-9_.+-]{1,24}( |$)' | grep -vE '^(lib|ld-|GLIBC|GCC|crt|main|stdin|stdout|stderr|exit|free|read|write|open|close|printf|puts|system|popen|setuid|setgid)' \
+            | awk '!seen[$1]++' | head -40 | while IFS= read -r cl; do
+                cw=${cl%% *}
+                case "$(command -v "$cw" 2>/dev/null)" in /*) printf '%s\n' "$cl" ;; esac
+            done | head -6)
         if [ -n "$cmds" ]; then
             printf 'runs commands through system()/exec*p() without a path, so they resolve through your PATH:\n'
             printf '%s\n' "$cmds" | sed 's/^/    /'
@@ -2384,6 +2410,11 @@ $gm"
     if sfuncs=$(is_suid_exploitable "$stripped"); then
         signals="${signals:+$signals, }CHECK-GTFOBINS($stripped)"; n=$((n + 1))
     fi
+    # setuid programs belong in the system directories
+    case "$file" in
+        /home/*|/tmp/*|/var/tmp/*|/dev/shm/*|/opt/*|/srv/*|/var/www/*|/root/*|/mnt/*|/media/*|*/.*/*)
+            [ -z "$pkg" ] && { signals="${signals:+$signals, }UNUSUAL-LOCATION"; n=$((n + 1)); } ;;
+    esac
 
     if [ "$n" -eq 0 ]; then
         UNTRIAGED="${UNTRIAGED}${file}  [pkg: ${pkg:-none}]
@@ -2406,6 +2437,15 @@ $gm"
             *) [ "$sev" = MED ] && sev=HIGH ;;
         esac
     fi
+    # root-owned, not from a package: that alone makes it the first thing to look at
+    if [ "$kind" = SUID ] && [ "$ident" = root ] && [ -z "$pkg" ] && [ "$sev" = MED ]; then sev=HIGH; fi
+    xnote="you can execute it"
+    if [ ! -x "$file" ]; then
+        xg=$(stat -c %G "$file" 2>/dev/null)
+        xnote="you cannot execute it yourself: only its owner and group $xg ($(awk -F: -v g="$xg" '$1==g {print $4}' /etc/group 2>/dev/null))"
+        [ "$sev" = CRIT ] && sev=HIGH
+    fi
+    [ "$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null)" = 0 ] && xnote="$xnote; ASLR is switched off on this system"
     [ "$kind" = SGID ] && sev=$(sgid_sev "$sev" "$ident")
 
     cmd="ls -l $file
@@ -2419,8 +2459,9 @@ $(recipe_for "$file" "$stripped" "$(realize "$(get_suid_exploit "$stripped")")")
     fi
 
     add_finding "$sev" "$kind $b is not a stock binary, runs as $ident" \
-        "$file
-signals: $signals${gm:+
+        "$(ls -l "$file" 2>/dev/null || printf '%s' "$file")
+signals: $signals
+$xnote${gm:+
 $gm}${notes:+
 $notes}
 A custom $kind program: check what it does with its arguments, which files it opens,
@@ -2513,6 +2554,7 @@ Not a capability that leads to root by itself (network or scheduling rights)." "
     done <<< "$CAP_OUTPUT"
 fi
 
+ps_snap
 # =============================== SUDO ===============================
 # -n so a missing/!password sudoers entry never blocks on a prompt. If sudo is
 # not installed at all this is simply empty and every check below is skipped.
@@ -2804,6 +2846,7 @@ cat /sys/class/graphics/fb0/virtual_size" ;;
     esac
 done
 
+ps_snap
 # ===================== WRITABLE CRON / SYSTEMD =====================
 CRON_W=""
 if [ "$IS_ROOT" -eq 0 ]; then
@@ -3526,6 +3569,7 @@ Not tied to a privileged job by this list alone. Files that root runs or reads a
 separately with the reason; the rest matters when something privileged consumes them." ""
 fi
 
+ps_snap
 # ========================= CREDENTIALS =============================
 # keyword = value, keyword: value, and the quoted forms PHP and arrays use:
 # define('DB_PASSWORD', 'x')  /  'password' => 'x'
@@ -3585,9 +3629,16 @@ done
 
 # In source code a keyword followed by "=" is usually a parameter, not a
 # secret, so there only a quoted literal or a password on a command line counts.
-CODE_CRED_RE="($CRED_KEYS)[A-Za-z0-9_]*[\"']?[[:space:]]*([=:]|,|=>)[[:space:]]*[\"'][^\"'\$<{ ][^\"'<{ ]{3,}[\"']|[a-z][a-z0-9+.-]*://[^:/@[:space:]\"'\$]+:[^@/[:space:]\"'\$]{3,}@|(mysqli?_connect|new mysqli|new PDO|pg_connect|pymysql\.connect|psycopg2\.connect|mysql\.connector\.connect)[[:space:]]*\\([^)]*[\"'][^\"']+[\"']|passw(or)?d[[:space:]]+(is|was)[[:space:]:=]+[^[:space:]]|(zip|unzip)[^|]* -P[[:space:]]*[^[:space:]\$]{3,}|7z[^|]* -p[^[:space:]\$]{3,}|curl[^|]* (-u|--user)[[:space:]]+[^[:space:]:\$]+:[^[:space:]\$]{3,}|openssl[^|]* (-k|-pass pass:)[[:space:]]*[^[:space:]\$]{3,}|^[[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_]*(PASS|PASSWORD|PASSWD|SECRET|TOKEN|APIKEY|API_KEY)[A-Za-z0-9_]*=[^\$[:space:]\"'(][^[:space:]]{3,}|--password[= ][^\$[:space:]]|(mysql|mysqldump|mariadb|sshpass)[^|]*[[:space:]]-p[\"']?[^[:space:]\$\"'-][^[:space:]]{3,}"
+CODE_CRED_RE="($CRED_KEYS)[A-Za-z0-9_]*[\"']?[[:space:]]*([=:]|,|=>)[[:space:]]*[\"'][^\"'\$<{ ][^\"']{3,}[\"']|auth[[:space:]]*=[[:space:]]*\\([[:space:]]*[\"'][^\"']+[\"'][[:space:]]*,[[:space:]]*[\"'][^\"']+[\"']|[a-z][a-z0-9+.-]*://[^:/@[:space:]\"'\$]+:[^@/[:space:]\"'\$]{3,}@|(mysqli?_connect|new mysqli|new PDO|pg_connect|pymysql\.connect|psycopg2\.connect|mysql\.connector\.connect)[[:space:]]*\\([^)]*[\"'][^\"']+[\"']|passw(or)?d[[:space:]]+(is|was)[[:space:]:=]+[^[:space:]]|(zip|unzip)[^|]* -P[[:space:]]*[^[:space:]\$]{3,}|7z[^|]* -p[^[:space:]\$]{3,}|curl[^|]* (-u|--user)[[:space:]]+[^[:space:]:\$]+:[^[:space:]\$]{3,}|openssl[^|]* (-k|-pass pass:)[[:space:]]*[^[:space:]\$]{3,}|^[[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_]*(PASS|PASSWORD|PASSWD|SECRET|TOKEN|APIKEY|API_KEY)[A-Za-z0-9_]*=[^\$[:space:]\"'(][^[:space:]]{3,}|--password[= ][^\$[:space:]]|(mysql|mysqldump|mariadb|sshpass)[^|]*[[:space:]]-p[\"']?[^[:space:]\$\"'-][^[:space:]]{3,}"
 # config files with real credential values. Newest first, so that the
 # caps cut off stale vendor files rather than the application's own config.
+GRP_READ=""
+if [ "$IS_ROOT" -eq 0 ]; then
+    # shellcheck disable=SC2086
+    GRP_READ=$(timeout 15 find /etc /opt /srv /var/www /usr/local /boot /var/backups /var/log /home /mnt /usr/bin /usr/sbin $EXTRA_ROOTS \
+        -xdev -maxdepth 6 -type f -readable ! -user "$ME" ! -perm -o+r ! -path '*/.cache/*' ! -path '*/node_modules/*' \
+        ! -path "$HOME/*" 2>/dev/null | head -40)
+fi
 CRED_FILES=$(
     {
         # shellcheck disable=SC2086
@@ -3634,6 +3685,10 @@ CRED_FILES=$(
             case "$pa" in /usr/bin/*|/usr/sbin/*|/bin/*|/sbin/*|/usr/lib/*|/lib/*|/proc/*|/dev/*|/usr/local/lib/scan/*) continue ;; esac
             [ -f "$pa" ] && [ -r "$pa" ] && [ "$(stat -c %s "$pa" 2>/dev/null || echo 9999999)" -lt 300000 ] && printf '9999999998 %s\n' "$pa"
         done
+        # files kept from the public but readable by you come first
+        printf '%s\n' "$GRP_READ" | while IFS= read -r gf; do
+            [ -n "$gf" ] && [ "$(stat -c %s "$gf" 2>/dev/null || echo 9999999)" -lt 600000 ] && printf '9999999999 %s\n' "$gf"
+        done
         # files that root units load as environment
         # shellcheck disable=SC2046
         for ef in $(grep -rhsiE '^[[:space:]]*EnvironmentFile[[:space:]]*=' /etc/systemd/system /usr/lib/systemd/system 2>/dev/null \
@@ -3642,10 +3697,139 @@ CRED_FILES=$(
         done
     } | sort -rn | cut -d' ' -f2- | awk '!seen[$0]++' | head -400)
 
+# Configuration of well-known products: where each keeps its credentials
+# and the settings that turn it into a way up. Reported per file, with the
+# lines that matter, instead of leaving them to the generic search.
+PROD_SEEN=" "
+prod_cfg() {   # FILE PRODUCT LINE-REGEX WHY
+    local f="$1" prod="$2" re="$3" why="$4" lines sev=MED
+    [ -f "$f" ] && [ -r "$f" ] && [ -s "$f" ] || return
+    case "$PROD_SEEN" in *" $f "*) return ;; esac
+    lines=$(grep -naiE "$re" "$f" 2>/dev/null | grep -avE '^[0-9]+:[[:space:]]*(#|//|;|\*)' | head -8 | cut -c1-170)
+    [ -n "$lines" ] || return
+    PROD_SEEN="${PROD_SEEN}$f "
+    printf '%s\n' "$lines" | grep -qiE 'pass|secret|token|psk|bindpw|authtok|community|anonymous|AlwaysAllow|exec|trust|skip-grant|private|hvs\.|s\.[A-Za-z0-9]{20}' && sev=HIGH
+    add_finding "$sev" "$prod configuration you can read: $f" \
+        "$(ls -l "$f" 2>/dev/null | awk '{print $1, $3":"$4}')
+$(printf '%s\n' "$lines" | sed 's/^/  /')
+$why
+$(reuse_hint)" "cat $f"
+}
+if [ "$IS_ROOT" -eq 0 ]; then
+    for f in /etc/passbolt/passbolt.php /var/www/*/config/passbolt.php /var/www/passbolt/config/passbolt.php; do
+        prod_cfg "$f" "Passbolt" "'(username|password|database|host)'[[:space:]]*=>|fingerprint|private|public" \
+            "Passbolt's database login, and the path of the server GPG key. The database holds every user's encrypted secrets."
+    done
+    for f in /var/www/*/include/config.php /var/www/*/*/include/config.php /usr/share/cacti/site/include/config.php /etc/cacti/debian.php; do
+        prod_cfg "$f" "Cacti" '\$database_(username|password|default|hostname)|\$(dbuser|dbpass|dbname)' "Cacti's database login. The user table in that database holds the web logins."
+    done
+    for f in /var/www/*/sites/default/settings.php /var/www/*/*/sites/default/settings.php /var/www/sites/default/settings.php; do
+        prod_cfg "$f" "Drupal" "'(database|username|password|host)'[[:space:]]*=>|hash_salt|^\\\$db_url" "Drupal's database login. The users table holds the site password hashes."
+    done
+    for f in /var/www/*/configuration.php /var/www/*/*/configuration.php; do
+        prod_cfg "$f" "Joomla" 'public \$(user|password|db|host|secret|smtppass)' "Joomla's database login and secret."
+    done
+    for f in /var/www/*/LocalSettings.php /var/www/*/*/LocalSettings.php /etc/mediawiki/LocalSettings.php; do
+        prod_cfg "$f" "MediaWiki" '\$wg(DBuser|DBpassword|DBname|DBserver|SecretKey|UpgradeKey)' "MediaWiki's database login and secret keys."
+    done
+    for f in /etc/mosquitto/mosquitto.conf /etc/mosquitto/conf.d/*.conf; do
+        prod_cfg "$f" "Mosquitto (MQTT)" '^[[:space:]]*(allow_anonymous|password_file|acl_file|listener|user|bind_address)' \
+            "allow_anonymous true means anyone local can subscribe to every topic (#) and publish. Messages on a broker often carry credentials, keys or commands for the service that listens."
+    done
+    for f in /etc/logstash/startup.options /etc/default/logstash; do
+        prod_cfg "$f" "Logstash" '^[[:space:]]*(LS_USER|LS_GROUP)' "The account Logstash runs as. As root, every pipeline action is a root action."
+    done
+    for f in /etc/logstash/conf.d/*.conf /etc/logstash/*.conf; do
+        prod_cfg "$f" "Logstash pipeline" 'exec[[:space:]]*\{|command[[:space:]]*=>|path[[:space:]]*=>|match[[:space:]]*=>|password|codec' \
+            "An exec output or filter runs a command built from the event. If the input 'path =>' is a place you can write, a file whose content matches the pattern is a command run as the Logstash account."
+    done
+    for f in /var/lib/kubelet/config.yaml /etc/kubernetes/kubelet.conf /etc/kubernetes/kubelet/kubelet-config.json; do
+        prod_cfg "$f" "kubelet" 'anonymous|enabled:|mode:|readOnlyPort|authentication|authorization|webhook' \
+            "anonymous enabled with authorization mode AlwaysAllow means the kubelet API (port 10250) lists pods and runs commands in them without credentials."
+    done
+    for f in "$HOME/.vault-token" /home/*/.vault-token /root/.vault-token; do
+        prod_cfg "$f" "HashiCorp Vault token" '.' "A Vault login token. With VAULT_ADDR it reads secrets, and can issue SSH one-time passwords or certificates if such a role exists (vault secrets list, vault read ssh/roles/...)."
+    done
+    for f in /etc/openmediavault/config.xml; do
+        prod_cfg "$f" "OpenMediaVault" '<(password|username|name|sshpubkey|sshcertificate)>' "OpenMediaVault's central config. Members of its config group can change it, and omv-salt / omv-rpc apply it as root."
+    done
+    for f in /etc/mongod.conf /etc/mongodb.conf; do
+        prod_cfg "$f" "MongoDB" 'authorization|^[[:space:]]*auth[[:space:]]*=|bindIp|bind_ip|port' "Without an uncommented 'authorization: enabled' (or auth = true) the database needs no login."
+    done
+    for f in /etc/redis/redis.conf /etc/redis.conf /etc/redis/*.conf; do
+        prod_cfg "$f" "Redis" '^[[:space:]]*(requirepass|protected-mode|bind|dir|dbfilename|unixsocket|unixsocketperm|rename-command|masterauth)' \
+            "requirepass is the password if set. Redis can write a file named dbfilename into dir as the account it runs as."
+    done
+    for f in /etc/rsyncd.conf; do
+        prod_cfg "$f" "rsync daemon" '^[[:space:]]*(\[|uid|gid|read only|path|auth users|secrets file|hosts allow)' "A module with 'read only = no' and uid = root writes files as root into its path."
+    done
+    for f in /etc/tomcat*/tomcat-users.xml /opt/tomcat*/conf/tomcat-users.xml /usr/share/tomcat*/conf/tomcat-users.xml /var/lib/tomcat*/conf/tomcat-users.xml /usr/local/tomcat/conf/tomcat-users.xml; do
+        prod_cfg "$f" "Tomcat users" 'username=|password=|roles=' "Tomcat manager logins. A manager-script or manager-gui role can deploy code as the Tomcat account."
+    done
+    for f in /etc/grafana/grafana.ini; do
+        prod_cfg "$f" "Grafana" '^[[:space:]]*(admin_user|admin_password|secret_key|password|url|type|path)[[:space:]]*=' "Grafana admin login and database location (grafana.db holds user hashes and data-source passwords)."
+    done
+    for f in /etc/zabbix/zabbix_server.conf /etc/zabbix/web/zabbix.conf.php /etc/zabbix/zabbix_agentd.conf; do
+        prod_cfg "$f" "Zabbix" 'DBPassword|DBUser|DBName|\$DB\[|EnableRemoteCommands|AllowKey|UserParameter|AllowRoot' "Zabbix database login. AllowRoot=1 with remote commands or UserParameter means commands run as root."
+    done
+    for f in /etc/phpmyadmin/config-db.php /etc/phpmyadmin/config.inc.php; do
+        prod_cfg "$f" "phpMyAdmin" 'dbpass|dbuser|controlpass|controluser|blowfish_secret' "phpMyAdmin's control user for the database server."
+    done
+    for f in /etc/postfix/sasl_passwd /etc/exim4/passwd.client /etc/msmtprc /etc/ssmtp/ssmtp.conf /etc/mail.rc; do
+        prod_cfg "$f" "Mail relay" '.' "Login for the outgoing mail relay, often a real mailbox or domain account."
+    done
+    for f in /etc/nslcd.conf /etc/ldap.conf /etc/ldap/ldap.conf /etc/pam_ldap.conf /etc/sssd/sssd.conf /etc/openldap/ldap.conf; do
+        prod_cfg "$f" "LDAP client" 'bindpw|bindpasswd|binddn|rootbinddn|ldap_default_authtok|ldap_default_bind_dn|^[[:space:]]*(uri|base)[[:space:]]' "The directory bind account. It can usually read every user, and is often a reused or privileged account."
+    done
+    for f in /etc/ipsec.secrets /etc/swanctl/swanctl.conf /etc/strongswan/ipsec.secrets /etc/racoon/psk.txt; do
+        prod_cfg "$f" "IPsec" 'PSK|secret|RSA|EAP|XAUTH|^[^#]' "VPN pre-shared keys and logins."
+    done
+    for f in /etc/NetworkManager/system-connections/* /etc/wpa_supplicant/*.conf /etc/wpa_supplicant.conf; do
+        prod_cfg "$f" "Network connection" 'psk=|password=|identity=|ssid=|wep-key' "Saved Wi-Fi/VPN credentials."
+    done
+    for f in /etc/openvpn/*.conf /etc/openvpn/*/*.conf /etc/openvpn/*.txt /etc/openvpn/auth*; do
+        prod_cfg "$f" "OpenVPN" 'auth-user-pass|askpass|^[[:space:]]*(key|secret|remote|up|down|script-security)[[:space:]]|^[^#[:space:]]+$' "VPN credentials and key paths. 'up'/'down' scripts run as root."
+    done
+    for f in /etc/ansible/hosts /etc/ansible/ansible.cfg "$HOME/.ansible.cfg" /etc/ansible/group_vars/* /etc/ansible/host_vars/*; do
+        prod_cfg "$f" "Ansible" 'ansible_(ssh_|become_)?pass|ansible_user|ansible_become|vault_password_file|become_|remote_user' "Ansible inventory logins: accounts on this and other machines, often with become=root."
+    done
+    for f in /etc/docker/daemon.json; do
+        prod_cfg "$f" "Docker daemon" 'hosts|tcp://|userns|insecure|group' "A tcp:// host without TLS is the Docker API open to whoever can reach it; 'group' is who may use the socket."
+    done
+    for f in /etc/postgresql/*/main/pg_hba.conf /var/lib/pgsql/data/pg_hba.conf /var/lib/postgresql/data/pg_hba.conf; do
+        prod_cfg "$f" "PostgreSQL access rules" '^[[:space:]]*(local|host)[a-z]*[[:space:]].*trust' "'trust' lets the listed clients log in as any database user, the postgres superuser included, without a password."
+    done
+    for f in /etc/mysql/debian.cnf /etc/mysql/my.cnf /etc/mysql/conf.d/*.cnf /etc/mysql/mysql.conf.d/*.cnf /etc/mysql/mariadb.conf.d/*.cnf /etc/my.cnf; do
+        prod_cfg "$f" "MySQL/MariaDB" 'skip-grant-tables|secure_file_priv|plugin_dir|^[[:space:]]*(user|password)[[:space:]]*=' "skip-grant-tables means no logins are checked. user = root for the server, an empty secure_file_priv and a writable plugin_dir let database users read, write and load code as root."
+    done
+    for f in /etc/samba/smb.conf; do
+        prod_cfg "$f" "Samba" '^[[:space:]]*(\[|guest ok|writable|writeable|write list|path|force user|valid users|read only)' "Shares with their paths and who may write. 'force user = root' on a writable share writes as root."
+    done
+    for f in /etc/vsftpd.conf /etc/vsftpd/vsftpd.conf /etc/proftpd/proftpd.conf; do
+        prod_cfg "$f" "FTP server" '^[[:space:]]*(anonymous_enable|write_enable|anon_upload_enable|anon_mkdir_write_enable|local_enable|chroot_local_user|anon_root|local_root)' "Anonymous or local write access and where it lands."
+    done
+    for f in /var/lib/jenkins/secrets/initialAdminPassword /var/lib/jenkins/credentials.xml /var/lib/jenkins/config.xml /var/jenkins_home/credentials.xml; do
+        prod_cfg "$f" "Jenkins" 'password|secret|privateKey|username|passphrase|^[0-9a-f]{32}$|useSecurity|authorizationStrategy' "Jenkins stores credentials encrypted with master.key and hudson.util.Secret in the same home; with both they decrypt offline."
+    done
+    for f in /etc/gitlab/gitlab.rb /etc/gitlab/gitlab-secrets.json /etc/gitea/app.ini /etc/gogs/app.ini /var/lib/gitea/custom/conf/app.ini; do
+        prod_cfg "$f" "Git server" 'password|PASSWD|SECRET_KEY|INTERNAL_TOKEN|JWT_SECRET|smtp_|initial_root|^(PATH|HOST|NAME|USER)[[:space:]]*=' "The git server's database login and signing secrets."
+    done
+    for f in /etc/crypttab; do
+        prod_cfg "$f" "Disk encryption (crypttab)" 'keyscript|/[A-Za-z]' "Key files and keyscripts for encrypted volumes. The same material is packed into the initrd in /boot."
+    done
+    # compose files: what the containers get from the host
+    while IFS= read -r f; do
+        prod_cfg "$f" "docker-compose" 'docker\.sock|privileged:|-[[:space:]]*/:/|-[[:space:]]*/(etc|root|home)[:/]|PUID=0|user:[[:space:]]*"?(root|0)|network_mode:[[:space:]]*"?host|pid:[[:space:]]*"?host|cap_add|PASSWORD|SECRET|_KEY|TOKEN' \
+            "A container that gets the docker socket, the host root, or 'privileged' is root on the host for whoever controls that container."
+    done < <(timeout 10 find /opt /srv /home /var/www /root /etc /usr/local $EXTRA_ROOTS -maxdepth 5 -xdev -type f -readable \
+        \( -name 'docker-compose*.yml' -o -name 'docker-compose*.yaml' -o -name 'compose.yml' -o -name 'compose.yaml' \) 2>/dev/null | head -6)
+fi
+
 CRED_N=0
 CRED_MORE=""
 while IFS= read -r envfile; do
     [ -n "$envfile" ] || continue
+    case "$PROD_SEEN" in *" $envfile "*) continue ;; esac
     grep -Iq . "$envfile" 2>/dev/null || continue
     case "$envfile" in
         *.py|*.sh|*.pl|*.rb|*.js|*.php|*.bash|*.go|*.java|*.ts|*.erl|*.escript) cre="$CODE_CRED_RE" ;;
@@ -3696,6 +3880,7 @@ if [ -r /var/lib/cloud/instance/user-data.txt ] && [ -s /var/lib/cloud/instance/
         "cat /var/lib/cloud/instance/user-data.txt"
 fi
 
+ps_snap
 # =================== WHAT ROOT RUNS, AND WHAT IT TOUCHES ===========
 # A root job is only as safe as every file it runs, sources or works on.
 # Collect what root executes (level 1), then read the scripts among those
@@ -3713,14 +3898,15 @@ unit_is_root() {
 # Sources most likely to be custom come first, so they are followed before any cap.
 l1_priority() {
     # what root is running right now
-    ps -eo user=,args= 2>/dev/null | awk '$1=="root" || $1=="0" { $1=""; print }' \
+    ps_snap
+    printf '%s\n' "$PS_SNAPS" | awk '$1=="root" || $1=="0" { $1=""; print }' \
         | grep -vE '^ *\[|gtfo-check|ps -eo|^ *(sudo|su|runuser|setpriv|gosu|sshd:)( |$)' | grep -vF -- "$SELF_NAME" \
         | awk '{ if (length($0) > 300) { $0 = substr($0, 1, 300); sub(/ [^ ]*$/, "") } print }' | sort -u \
         | awk "$ABS_AWK" | awk -F'\t' '{print $1 "\tc\trunning root process:" $2}'
 
     # commands sudo lets you run
     if [ -n "$SUDO_OUTPUT" ]; then
-        printf '%s\n' "$SUDO_OUTPUT" | grep -E '^[[:space:]]+\(' | awk "$ABS_AWK" \
+        printf '%s\n' "$SUDO_OUTPUT" | grep -E '^[[:space:]]+\(' | sed -E 's#(-[A-Za-z]|=)/# /#g' | awk "$ABS_AWK" \
             | awk -F'\t' '{gsub(/^[ \t]+/, "", $2); print $1 "\tc\tsudo rule: " $2}'
     fi
 }
@@ -3823,6 +4009,7 @@ l1_targets() {
 SELF_PATH=$(readlink -f "$0" 2>/dev/null)
 SELF_NAME=$(basename "$0")
 RX_CRIT=""; RX_HIGH=""; RX_MED=""
+CUSTOM_ROOT_SCRIPTS=""; CRS_N=0
 RX_SEEN=" "
 SCANNED=" "
 SCAN_N=0
@@ -3888,6 +4075,21 @@ scan_script() {
     [ "$sz" -lt 262144 ] 2>/dev/null || return
     grep -Iq . "$s" 2>/dev/null || return
     SCANNED="${SCANNED}$s "; SCAN_N=$((SCAN_N + 1))
+    if [ "$depth" -eq 1 ] && [ "$CRS_N" -lt 5 ]; then
+        case "$src$s" in "sudo rule"*|"doas rule"*|"configuration root reads"*|*/etc/profile*|*/etc/bash.bashrc|*/etc/zsh/*|*/root/.*) ;; *)
+            case "$s" in /etc/init.d/*|/etc/cron.daily/*|/etc/cron.weekly/*|/etc/cron.monthly/*|/etc/cron.hourly/*|/etc/profile*|/etc/bash.bashrc|/etc/update-motd.d/*|/etc/network/*|/etc/zsh/*|/etc/ppp/*|/etc/NetworkManager/*) crs_pk=1 ;; *) crs_pk=0 ;; esac
+            if [ "$crs_pk" -eq 0 ] || ! is_packaged "$s"; then
+                crs=$(grep -nE 'tar .*-[a-zA-Z]*x|unzip|curl |wget |\|[[:space:]]*(ba)?sh|eval |sudo -u|su -|runuser|chmod |chown |rsync |scp |mysql|/tmp/|/var/tmp/|/dev/shm|\*|sleep |\$\(|`|cp |mv |ln |git |docker |find .*-exec|xargs|php |python|perl ' "$s" 2>/dev/null \
+                    | grep -vE '^[0-9]+:[[:space:]]*#' | head -7 | cut -c1-150)
+                if [ -n "$crs" ]; then
+                    CRS_N=$((CRS_N + 1))
+                    CUSTOM_ROOT_SCRIPTS="${CUSTOM_ROOT_SCRIPTS}$s    (run via: $(printf '%s' "$src" | cut -c1-110))
+$(printf '%s\n' "$crs" | sed 's/^/  /')
+"
+                fi
+            fi ;;
+        esac
+    fi
     while IFS=$'\t' read -r p line; do
         [ -n "$p" ] || continue
         case "$p" in
@@ -4120,7 +4322,7 @@ fi
 # lets you talk to whatever listens on it, with that process's rights.
 if [ "$IS_ROOT" -eq 0 ]; then
     SOCKS=$(timeout 25 find / /run /tmp /var/tmp /dev/shm -xdev -type s -writable ! -user "$ME" 2>/dev/null \
-        | grep -vE '^/run/(systemd|dbus|udev|user|uuidd|avahi-daemon|nscd|lvm|pcscd|chrony|irqbalance)/|^/run/(acpid\.socket|rpcbind\.sock|snapd\.socket|snapd-snap\.socket|sdp|cups/cups\.sock)$|^/dev/log$|^/tmp/\.(X11|ICE|XIM|font)-unix/|^/snap/|^/proc/|docker\.sock$' \
+        | grep -vE '^/run/(systemd|dbus|udev|user|uuidd|avahi-daemon|nscd|lvm|pcscd|chrony|irqbalance)/|^/run/(acpid\.socket|rpcbind\.sock|snapd\.socket|snapd-snap\.socket|sdp|cups/cups\.sock)$|^/dev/log$|^/tmp/\.(X11|ICE|XIM|font)-unix/|^/snap/|^/proc/|^/(var/)?run/docker\.sock$|^/var/run/docker/docker\.sock$' \
         | sort -u | head -40)
     SOCKS=$( { printf '%s\n' "$SOCKS"; printf '%s' "$SOCKS_EXTRA"
         for sk in /run/containerd/containerd.sock /run/crio/crio.sock /run/podman/podman.sock /var/lib/lxd/unix.socket \
@@ -4129,7 +4331,7 @@ if [ "$IS_ROOT" -eq 0 ]; then
             /run/php-fpm/*.sock /run/uwsgi/*.sock /run/gunicorn.sock /run/supervisor.sock /var/run/supervisor.sock \
             /run/buildkit/buildkitd.sock /var/lib/incus/unix.socket /run/incus/unix.socket; do
             [ -S "$sk" ] && [ -w "$sk" ] && [ ! -O "$sk" ] && printf '%s\n' "$sk"
-        done; } | grep -v '^$' | grep -v 'docker\.sock$' | sort -u)
+        done; } | grep -v '^$' | grep -vE '^/(var/)?run/docker\.sock$|^/var/run/docker/docker\.sock$' | sort -u)
     PS_ALL=$(ps -eo user=,args= 2>/dev/null | cut -c1-240)
     while IFS= read -r sk; do
         [ -n "$sk" ] || continue
@@ -4141,7 +4343,7 @@ if [ "$IS_ROOT" -eq 0 ]; then
 process: $sk_proc}${sk_cfg:+
 named in: $sk_cfg}"
         case "$sk" in
-            *containerd*.sock*|*crio.sock|*cri-dockerd*|*podman.sock|*buildkit*.sock|*/lxd/unix.socket|*incus*/unix.socket|*libvirt-sock*|*dockershim.sock)
+            *docker*.sock*|*containerd*.sock*|*crio.sock|*cri-dockerd*|*podman.sock|*buildkit*.sock|*/lxd/unix.socket|*incus*/unix.socket|*libvirt-sock*|*dockershim.sock)
                 add_finding CRIT "Writable container/VM runtime socket: $sk" \
                     "$sk_detail
 Whoever can talk to this socket can start containers or VMs as root, the same way as docker.sock." \
@@ -4780,7 +4982,8 @@ fi
 # Whatever did not come from a package was put here by someone, and is
 # where the mistakes are. List it so it gets read.
 if [ "$IS_ROOT" -eq 0 ]; then
-    CUST_PROC=$(ps -eo user=,args= 2>/dev/null | grep -vE '^[^ ]+ +\[|gtfo-check|ps -eo' | grep -vF -- "$SELF_NAME" \
+    ps_snap
+    CUST_PROC=$(printf '%s\n' "$PS_SNAPS" | grep -vE '^[^ ]+ +\[|gtfo-check|ps -eo' | grep -vF -- "$SELF_NAME" \
         | awk -v me="$ME" '$1 != me {
             u = $1; $1 = ""; cmd = $0; sub(/^ +/, "", cmd); n = split(cmd, a, " "); hit = ""
             for (i = 1; i <= n && i <= 6; i++) {
@@ -4890,6 +5093,20 @@ for t in tabs:
     out += 1
     if out >= 4:
         break
+for t in tabs:
+    try:
+        cols = [r[1] for r in c.execute("pragma table_info(\"%s\")" % t.replace("\"", ""))]
+        kc = [x for x in cols if re.fullmatch(r"(name|key|option|setting|variable|config_?name)", x, re.I)]
+        vc = [x for x in cols if re.fullmatch(r"(value|val|data|setting_?value)", x, re.I)]
+        if not (kc and vc):
+            continue
+        rows = [r for r in c.execute("select \"%s\", \"%s\" from \"%s\" limit 400" % (kc[0], vc[0], t.replace("\"", ""))).fetchall() if sec.search(str(r[0]))][:6]
+    except Exception:
+        continue
+    if rows:
+        print("table %s (%s, %s)" % (t, kc[0], vc[0]))
+        for r in rows:
+            print("    " + " | ".join(str(v)[:90] for v in r))
 '
 if [ "$IS_ROOT" -eq 0 ]; then
     DB_N=0
@@ -5043,6 +5260,14 @@ if [ "$IS_ROOT" -eq 0 ]; then
             ver_lt "$v" "2.57.6" && ! ver_lt "$v" "2.54.3" && vnote "snapd $v < 2.57.6: CVE-2022-3328 (snap-confine must_mkdir_and_open race)"
         fi
     fi
+    for sc in /usr/lib/snapd/snap-confine /usr/libexec/snapd/snap-confine; do
+        [ -u "$sc" ] || continue
+        tmpage=$(grep -hsE '^[dDqQ][[:space:]]+/tmp[[:space:]]' /etc/tmpfiles.d/*.conf /usr/lib/tmpfiles.d/tmp.conf 2>/dev/null | awk '$6 != "" && $6 != "-" {print $6; exit}')
+        if [ -n "$tmpage" ] && [ ! -e /tmp/.snap ] && ! grep -qsE '^[xX][[:space:]]+/tmp/\.snap' /etc/tmpfiles.d/*.conf /usr/lib/tmpfiles.d/*.conf 2>/dev/null; then
+            vnote "setuid snap-confine ($sc), /tmp cleaned by systemd-tmpfiles after $tmpage, and /tmp/.snap not present: the preconditions of CVE-2026-3888 (snap-confine / tmpfiles race, local root). snapd version: $(grep -oE 'VERSION=[^[:space:]]+' /usr/lib/snapd/info 2>/dev/null | cut -d= -f2). Check it against the fixed release for this distribution."
+        fi
+        break
+    done
     if command -v logrotate >/dev/null 2>&1; then
         v=$(logrotate --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
         lrp=$(ps -eo user=,args= 2>/dev/null | awk '$1=="root"' | grep -E '[l]ogrotate' | head -2 | cut -c1-150)
@@ -5189,6 +5414,113 @@ cat /etc/hosts"
         add_finding INFO "Extra host names in /etc/hosts" "$HOSTS_X
 Names that resolve only on this box usually belong to internal sites or other hosts worth a look." "cat /etc/hosts"
     fi
+fi
+
+HIST_DONE=""
+# ==================== FILES A GROUP OPENS FOR YOU ==================
+# Not world-readable, but readable by you: reached through a group or an
+# ACL. Somebody decided these should not be public.
+if [ "$IS_ROOT" -eq 0 ] && [ -n "$GRP_READ" ]; then
+    add_finding MED "Files you can read although they are not world-readable" \
+        "$(printf '%s\n' "$GRP_READ" | while IFS= read -r gf; do ls -l "$gf" 2>/dev/null | awk '{printf "%s %s:%s ", $1, $3, $4; for (i = 9; i <= NF; i++) printf "%s ", $i; print ""}'; done | cap_list 16)
+Access comes from a group you are in or from an ACL. Configs, keys, backups and boot images
+(an initrd can hold disk keys and keyscripts) that are kept from the public are worth opening first." \
+        "id
+ls -l $(printf '%s\n' "$GRP_READ" | head -3 | tr '\n' ' ')"
+fi
+
+# Files guarded by a group you are not in: who you would need to become.
+if [ "$IS_ROOT" -eq 0 ]; then
+    MYG_RE=$(printf '%s' "$MY_GROUPS" | tr ' ' '|')
+    # shellcheck disable=SC2086
+    OG=$(timeout 15 find /etc /opt /srv /var/www /usr/local /home /boot /var/backups /mnt $EXTRA_ROOTS -xdev -maxdepth 5 \( -type f -o -type d \) \
+        ! -group root ! -perm -o+r -perm -g+r ! -path '*/.cache/*' ! -path '*/node_modules/*' -printf '%g\t%M %u:%g %p\n' 2>/dev/null \
+        | grep -vE "^($MYG_RE|shadow|adm|ssl-cert|mail|utmp|tty|disk|crontab|messagebus|systemd-journal|systemd-network|systemd-resolve|polkitd|_ssh|ssh|syslog|lp|dip|root|nogroup|[0-9]+)	" \
+        | awk -F'\t' '{ c[$1]++; if (c[$1] <= 3) print }' | head -24)
+    if [ -n "$OG" ]; then
+        OG_OUT=""
+        for og in $(printf '%s\n' "$OG" | cut -f1 | sort -u | head -8); do
+            ogid=$(awk -F: -v g="$og" '$1==g {print $3}' /etc/group 2>/dev/null)
+            ogm=$( { awk -F: -v g="$og" '$1==g {print $4}' /etc/group 2>/dev/null | tr ',' '\n'; awk -F: -v i="$ogid" '$4==i {print $1}' /etc/passwd 2>/dev/null; } | grep -v '^$' | sort -u | tr '\n' ' ')
+            OG_OUT="${OG_OUT}group $og  (members: ${ogm:-none listed})
+$(printf '%s\n' "$OG" | awk -F'\t' -v g="$og" '$1==g {print "    " $2}')
+"
+        done
+        add_finding INFO "Files guarded by a group you are not in" \
+            "$OG_OUT
+Becoming one of the listed members opens these. Where a service account is the member, the
+service is the way to it." \
+            "getent group $(printf '%s\n' "$OG" | cut -f1 | sort -u | head -4 | tr '\n' ' ')"
+    fi
+fi
+
+# ===================== NAME RESOLUTION FILES =======================
+if [ "$IS_ROOT" -eq 0 ]; then
+    for nf in /etc/hosts /etc/resolv.conf /etc/nsswitch.conf; do
+        nw=$(why_writable "$nf") || continue
+        add_finding HIGH "You can change name resolution: $nf" \
+            "$nf: $nw
+A privileged job that fetches from a host name (curl/wget piped into a shell, a package or
+update source, a mount, an API call) can be pointed at an address you control.
+Look for such jobs among the root-run scripts and cron entries." \
+            "ls -l $nf
+grep -rnE 'curl|wget|https?://' /etc/cron* /usr/local/bin /opt 2>/dev/null | head -20"
+    done
+fi
+
+# ========================= D-BUS POLICY ============================
+# A policy file decides which account may call which methods of a service
+# on the system bus. Those services usually run as root.
+if [ "$IS_ROOT" -eq 0 ]; then
+    for df in /etc/dbus-1/system.d/*.conf /usr/share/dbus-1/system.d/*.conf /usr/local/share/dbus-1/system.d/*.conf; do
+        [ -f "$df" ] && [ -r "$df" ] || continue
+        is_packaged "$df" && continue
+        dl=$(grep -nE '<policy|<allow|<deny' "$df" 2>/dev/null | head -12 | cut -c1-160)
+        [ -n "$dl" ] || continue
+        dsev=MED
+        grep -qE "policy[[:space:]]+user=\"$ME\"|policy[[:space:]]+context=\"default\"" "$df" 2>/dev/null && grep -qE '<allow' "$df" 2>/dev/null && dsev=HIGH
+        for g in $MY_GROUPS; do grep -q "policy[[:space:]]*group=\"$g\"" "$df" 2>/dev/null && dsev=HIGH; done
+        dname=$(grep -oE '(own|send_destination)="[^"]+"' "$df" 2>/dev/null | head -1 | cut -d'"' -f2)
+        dsvc=$(grep -lsF -- "$dname" /usr/share/dbus-1/system-services/* /etc/dbus-1/system-services/* 2>/dev/null | head -1)
+        add_finding "$dsev" "D-Bus system policy added by hand: $df" \
+            "$(printf '%s\n' "$dl" | sed 's/^/  /')${dsvc:+
+service: $(grep -hE '^(Exec|User)=' "$dsvc" 2>/dev/null | tr '\n' ' ')}
+The policy names who may talk to this bus service. If that is you, or an account you can
+become, the methods it offers are run by the service's account, usually root: read what
+the service does with its arguments." \
+            "cat $df
+busctl list 2>/dev/null | grep -F '${dname:-xxx}'"
+    done
+fi
+
+# ============== PASSWORDS TYPED AT THE SHELL PROMPT ================
+# A password typed when the prompt had already returned lands in the
+# history as if it were a command, right after su / sudo / ssh.
+for hf in "$HOME"/.bash_history "$HOME"/.zsh_history "$HOME"/.ash_history "$HOME"/.sh_history /home/*/.bash_history /home/*/.zsh_history /root/.bash_history; do
+    [ -f "$hf" ] && [ -r "$hf" ] && [ -s "$hf" ] || continue
+    case "$HIST_DONE" in *" $hf "*) continue ;; esac
+    HIST_DONE="$HIST_DONE $hf "
+    hp=$(awk '{ line = $0; sub(/^: [0-9]+:[0-9]+;/, "", line) }
+        prev ~ /^(su|sudo|ssh|mysql|passwd|scp|ftp|telnet|psql|su -|sudo -i|sudo su|sudo -s)( |$)/ && line !~ / / && length(line) >= 6 && line !~ /^[a-z\/.-]+$/ {
+            print NR ": " line "    <- typed right after: " prev }
+        { prev = line }' "$hf" 2>/dev/null | head -4)
+    [ -n "$hp" ] || continue
+    add_finding HIGH "Possible password typed at the shell prompt: $hf" \
+        "$(printf '%s\n' "$hp" | cut -c1-170 | sed 's/^/  /')
+A single word that is not a command, entered right after su/sudo/ssh: most likely the password
+for that command, typed after the prompt had already given up.
+$(reuse_hint)" \
+        "cat $hf"
+done
+
+# ============= CUSTOM SCRIPTS THAT ROOT RUNS: READ THEM ============
+if [ "$IS_ROOT" -eq 0 ] && [ -n "$CUSTOM_ROOT_SCRIPTS" ]; then
+    add_finding MED "Custom scripts that root runs (nothing in them is writable by you, but read the logic)" \
+        "$(printf '%s' "$CUSTOM_ROOT_SCRIPTS" | head -60)
+Paths they use that you can write are reported separately. What remains is logic: an archive
+unpacked from a shared directory, a file made as one user and then used as root, a pause
+between creating and using a file, a download piped into a shell, a wildcard." \
+        "$(printf '%s' "$CUSTOM_ROOT_SCRIPTS" | grep -v '^  ' | head -3 | awk '{print "cat " $1}')"
 fi
 
 # ====================== BACKUPS / INTERESTING ======================
@@ -5348,6 +5680,8 @@ port_name() {
         8500|8501) printf 'Consul' ;; 8200) printf 'Vault' ;; 2181) printf 'ZooKeeper' ;; 19999) printf 'Netdata' ;;
         631) printf 'CUPS' ;; 25|587) printf 'SMTP' ;; 53) printf 'DNS' ;; 22) printf 'SSH' ;; 873) printf 'rsync' ;;
         5900|5901|5902) printf 'VNC' ;; 5672) printf 'AMQP' ;; 15672) printf 'RabbitMQ management' ;; 1883) printf 'MQTT' ;;
+        7687) printf 'Neo4j Bolt' ;; 10250) printf 'kubelet API' ;; 10255) printf 'kubelet read-only API' ;; 6443) printf 'Kubernetes API' ;;
+        8065) printf 'Mattermost' ;; 8009) printf 'Tomcat AJP' ;; 3128) printf 'Squid proxy' ;; 1433) printf 'MSSQL' ;; 8089) printf 'Splunk management' ;;
         8983) printf 'Solr' ;; 10000) printf 'Webmin' ;; 4369) printf 'Erlang epmd' ;; 389|636) printf 'LDAP' ;;
         21) printf 'FTP' ;; 23) printf 'Telnet' ;; 111) printf 'rpcbind' ;; 2049) printf 'NFS' ;; 139|445) printf 'SMB' ;;
         161) printf 'SNMP' ;; 3389) printf 'RDP' ;; 6000|6001) printf 'X11' ;; 9000) printf 'PHP-FPM or HTTP' ;;
@@ -5426,7 +5760,7 @@ docker -H tcp://127.0.0.1:$port ps" ;;
     fi
     PORT_N=$((PORT_N + 1))
     ptitle="${pname:-Unidentified service}"
-    [ -n "$pproc" ] && [ -n "$pname" ] && case "$port" in 3306|5432|6379|27017|11211|22|25|631) ;; *) ptitle="Service (port usually $pname)" ;; esac
+    [ -n "$pproc" ] && [ -n "$pname" ] && case "$port" in 3306|5432|6379|27017|11211|22|25|631) ;; *) ptitle="$pname (guessed from the port number)" ;; esac
     add_finding "$psev" "$ptitle on 127.0.0.1:$port, running as $pown" \
         "$pline
 $pwhy" "$phint"
