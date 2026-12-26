@@ -6,6 +6,23 @@
 # Data: GTFOBins (https://gtfobins.github.io/) — 435 binaries
 # Generated: 2026-11-06 | Extended: 2026-11-11
 
+# A shell started by a daemon can inherit an ignored SIGPIPE, which bash cannot
+# reset; every "| head" then prints write errors. Start once more with it reset.
+if [ -z "$GTFO_SIGPIPE" ] && [ -r /proc/$$/status ]; then
+    _sigign=$(awk '/^SigIgn:/{print $2}' /proc/$$/status 2>/dev/null)
+    case "$_sigign" in
+        *[13579bdfBDF]???)
+            GTFO_SIGPIPE=1; export GTFO_SIGPIPE
+            if command -v perl >/dev/null 2>&1; then
+                exec perl -e '$SIG{PIPE}="DEFAULT"; exec @ARGV' bash "$0" "$@"
+            elif command -v python3 >/dev/null 2>&1; then
+                exec python3 -c 'import os,signal,sys; signal.signal(signal.SIGPIPE,signal.SIG_DFL); os.execvp(sys.argv[1],sys.argv[1:])' bash "$0" "$@"
+            elif command -v python >/dev/null 2>&1; then
+                exec python -c 'import os,signal,sys; signal.signal(signal.SIGPIPE,signal.SIG_DFL); os.execvp(sys.argv[1],sys.argv[1:])' bash "$0" "$@"
+            fi ;;
+    esac
+fi
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
 # ========== SUID LOOKUP ==========
@@ -5579,7 +5596,22 @@ BACKUPS=$(timeout 20 find /opt /srv /tmp /var/backups /backup /backups /home -ma
     -type f -size +0c \( -name "*.zip" -o -name "*.tar*" -o -name "*.gz" -o -name "*.bz2" \
     -o -name "*.bak" -o -name "*.old" -o -name "*.backup" -o -name "*.sql" \
     -o -name "*.db" -o -name "*.sqlite" -o -name "*.kdbx" \) -readable 2>/dev/null \
-    | grep -vE '^/var/backups/(dpkg\.|apt\.extended_states|alternatives\.tar)|^/tmp/gtfo\.' | head -20)
+    | grep -vE '^/var/backups/(dpkg\.|apt\.extended_states|alternatives\.tar)|^/tmp/gtfo\.' \
+    | grep -vEi '/(changes|changelog|news|history|readme|licen[sc]e|copying|authors|todo)[^/]*$' \
+    | while IFS= read -r _bf; do
+          # an archive of yours inside a source tree is build material, not a backup
+          if [ -O "$_bf" ]; then
+              case "$_bf" in *.tar*|*.gz|*.bz2|*.zip)
+                  _bd=$(dirname "$_bf")
+                  for _sd in "$_bd" "$(dirname "$_bd")"; do
+                      if [ -e "$_sd/configure" ] || [ -e "$_sd/Makefile" ] || [ -e "$_sd/CMakeLists.txt" ] || [ -e "$_sd/package.json" ] || [ -e "$_sd/setup.py" ]; then
+                          continue 2
+                      fi
+                  done ;;
+              esac
+          fi
+          printf '%s\n' "$_bf"
+      done | head -20)
 if [ -n "$BACKUPS" ]; then
     DETAIL=""
     while IFS= read -r bf; do
@@ -5595,7 +5627,8 @@ if [ -n "$BACKUPS" ]; then
             *tar*|*gzip*|*bzip2*|*XZ*) bnames=$(timeout 6 tar tf "$bf" 2>/dev/null) ;;
             *Zip*) bnames=$(timeout 6 unzip -Z1 "$bf" 2>/dev/null) ;;
             *text*|*script*)
-                bh=$(grep -inE "$CRED_RE" "$bf" 2>/dev/null | grep -vEi "$NOISE_RE" | head -3 | cut -c1-170)
+                bh=$(grep -inE "$CRED_RE" "$bf" 2>/dev/null | grep -vEi "$NOISE_RE" \
+                    | grep -vE "[=:][[:space:]]*[\"']?[^A-Za-z0-9]{0,4}[\"']?[[:space:];,]*\$|:\\*:|^[0-9]+:[[:space:]]*[-*+] " | head -3 | cut -c1-170)
                 if [ -n "$bh" ]; then
                     BK_N=$((BK_N + 1))
                     add_finding HIGH "Credentials in backup file $bf" "$(printf '%s\n' "$bh" | sed 's/^/  /')
@@ -5668,6 +5701,25 @@ Commands another user typed: passwords on command lines, hosts they log in to, h
                 continue ;;
         esac
         printf '%s\n' "$CRED_FILES" | grep -qxF -- "$of" && continue
+        # a short note, hidden file or "backup" of another user: show it, a password
+        # often stands on a line of its own with nothing a pattern can hold on to
+        ofb=${of##*/}
+        if [ "$(wc -l < "$of" 2>/dev/null || echo 99)" -le 12 ] && [ "$(stat -c %s "$of" 2>/dev/null || echo 99999)" -le 1500 ]; then
+            case "$ofb" in
+                .bash*|.profile|.zsh*|.selected_editor|.sudo_as_admin*|.hushlogin|.lesshst|.wget-hsts|.Xauthority|.ICEauthority|.dmrc|.xsession*|user.txt|root.txt|flag.txt) ;;
+                .*|*backup*|*bak|*old|*note*|*pass*|*pw*|*cred*|*secret*|*todo*|*key*|*login*|*.txt)
+                    ohsev=MED
+                    if grep -qiE 'pass|pw|pwd|secret|key|cred|login|backup|steg|token' "$of" 2>/dev/null || printf '%s' "$ofb" | grep -qiE 'backup|bak|pass|pw|cred|secret|key|login'; then ohsev=HIGH; fi
+                    OH_N=$((OH_N + 1))
+                    add_finding "$ohsev" "Short note in another user's home: $of" \
+                        "$(ls -l "$of" 2>/dev/null)
+$(head -12 "$of" 2>/dev/null | cut -c1-170 | sed 's/^/  /')
+A line with a single odd word is probably a password; the text around it says what it is for
+(an account, an archive, a file hidden in a picture).
+$(reuse_hint)" "cat $of"
+                    continue ;;
+            esac
+        fi
         case "$of" in *.py|*.sh|*.js|*.php|*.rb|*.pl|*.go|*.java|*.ts|*.sage|*.c) ohre="$CODE_CRED_RE" ;; *) ohre="$CRED_RE" ;; esac
         oh=$(grep -inE "$ohre" "$of" 2>/dev/null | grep -vEi "$NOISE_RE" | head -4 | cut -c1-170)
         [ -n "$oh" ] || continue
@@ -5683,9 +5735,11 @@ if [ "$IS_ROOT" -eq 0 ] && [ -d "$HOME" ]; then
     while IFS= read -r of; do
         [ -n "$of" ] && [ "$OWN_N" -lt 5 ] || continue
         case "$CRED_FILES" in *"$of"*) continue ;; esac
+        printf '%s' "$of" | grep -qEi '/(changes|changelog|news|history|readme|licen[sc]e|copying|authors|todo)[^/]*$' && continue
         grep -Iq . "$of" 2>/dev/null || continue
         case "$of" in *.py|*.sh|*.js|*.php|*.rb|*.pl) ore="$CODE_CRED_RE" ;; *) ore="$CRED_RE" ;; esac
-        oh=$(grep -inE "$ore" "$of" 2>/dev/null | grep -vEi "$NOISE_RE" | head -4 | cut -c1-170)
+        oh=$(grep -inE "$ore" "$of" 2>/dev/null | grep -vEi "$NOISE_RE" \
+            | grep -vE "[=:][[:space:]]*[\"']?[^A-Za-z0-9]{0,4}[\"']?[[:space:];,]*\$|:\\*:" | head -4 | cut -c1-170)
         [ -n "$oh" ] || continue
         OWN_N=$((OWN_N + 1))
         add_finding HIGH "Credentials in a file in your own home: $of" \
