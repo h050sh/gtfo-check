@@ -11,7 +11,7 @@ chmod +x gtfo-check.sh
 ./gtfo-check.sh
 ```
 
-Options: `-v` adds recon context, `--no-color` disables colors, `--watch[=N]` also watches the process list for N seconds (default 60). `LHOST` / `LPORT` set the address used in suggested commands.
+Options: `-v` adds recon context, `--no-color` disables colors, `--watch [MIN]` only watches for new processes for MIN minutes (default 5, pspy-style) and reports a command root repeats as CRITICAL, `--scan-watch[=N]` watches the process list for N seconds during the normal scan. `LHOST` / `LPORT` set the address used in suggested commands.
 
 ## What it scans
 
@@ -39,7 +39,7 @@ Options: `-v` adds recon context, `--no-color` disables colors, `--watch[=N]` al
 | Keys | Private keys in and outside `~/.ssh`, which account accepts them, SSH certificate authorities |
 | Accounts and groups | Accounts with a login shell and their groups, docker/lxd/disk/shadow and non-default groups with what they give access to, extra uid-0 accounts |
 | Files and disks | `/etc/passwd`, `/etc/shadow` and copies, writable directories, block devices and device nodes outside `/dev`, fstab user mounts, NFS exports |
-| Cron and schedules | Non-default cron jobs, the user's own crontab, root-owned files in directories you own, opt-in process watch (`--watch[=N]`) |
+| Cron and schedules | Non-default cron jobs, the user's own crontab, root-owned files in directories you own, opt-in process watch (`--watch [MIN]`, `--scan-watch[=N]`) |
 | Context | Custom services and programs not from packages, web server sites, containers and Kubernetes tokens, anomalies under `/`, port knocking |
 | Known products | Credentials and risky settings in the config of common software: Passbolt, Cacti, Drupal, Joomla, MediaWiki, Mosquitto, Logstash, kubelet, Vault, MongoDB, Redis, rsync, Tomcat, Grafana, Zabbix, LDAP clients, IPsec, OpenVPN, Ansible, Docker, PostgreSQL, MySQL, Samba, FTP, Jenkins, git servers, docker-compose |
 | Group access | Files you can read although they are not world-readable, files guarded by groups you are not in, D-Bus policies added by hand, writable name-resolution files |
