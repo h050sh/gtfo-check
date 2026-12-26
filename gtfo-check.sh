@@ -1975,6 +1975,9 @@ pkg_fixed() {
     return 1
 }
 
+OLDVER=""
+oldver() { OLDVER="${OLDVER}$1
+"; }
 check_cve_setuid() {
     local b="$1" file="$2" v
     case "$b" in
@@ -1982,13 +1985,7 @@ check_cve_setuid() {
             v=$("$file" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
             [ -n "$v" ] || return 0
             ver_lt "$v" "0.120" || return 0
-            add_finding HIGH "pkexec $v is older than the PwnKit fix (CVE-2021-4034)" \
-                "$file
-polkit fixed this in 0.120. Distros backported the patch without bumping
-this string, so confirm against the package version before relying on it." \
-                "pkexec --version
-dpkg -l policykit-1 2>/dev/null || rpm -q polkit 2>/dev/null
-searchsploit CVE-2021-4034" ;;
+            oldver "pkexec $v: CVE-2021-4034 (PwnKit), if not backported" ;;
         sudo)
             v=$("$file" --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(p[0-9]+)?' | head -1)
             [ -n "$v" ] || return 0
@@ -2011,30 +2008,17 @@ has a rule limited to a host name other than ALL or this machine." \
 grep -rnE '^[^#].*[[:space:]][A-Za-z0-9_.-]+[[:space:]]*=' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | grep -v 'ALL[[:space:]]*='"
             fi
             [ -n "$(pkg_owner "$file")" ] && pkg_fixed sudo CVE-2021-3156 && return 0
-            add_finding HIGH "sudo $v is older than the Baron Samedit fix (CVE-2021-3156)" \
-                "$file
-Heap overflow in sudoedit reachable by any local user, no sudo rule needed.
-Backports may have patched this build, so check the package version too." \
-                "sudo --version | head -1
-dpkg -l sudo 2>/dev/null || rpm -q sudo 2>/dev/null
-searchsploit CVE-2021-3156" ;;
+            oldver "sudo $v: CVE-2021-3156 (Baron Samedit), if not backported" ;;
         exim|exim4)
             v=$("$file" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
             [ -n "$v" ] || return 0
             ver_lt "$v" "4.92" || return 0
-            add_finding HIGH "exim $v is in the CVE-2019-10149 range" \
-                "$file
-Fixed in 4.92. Local command execution as root via a crafted recipient." \
-                "exim --version | head -1
-searchsploit exim $v" ;;
+            oldver "exim $v: CVE-2019-10149 range (4.87 to 4.91 only)" ;;
         ntfs-3g)
             v=$("$file" --version 2>&1 | grep -oE '20[0-9]{2}\.[0-9]+(\.[0-9]+)?' | head -1)
             [ -n "$v" ] || return 0
             ver_lt "$v" "2017.3.23" || return 0
-            add_finding HIGH "ntfs-3g $v is older than the CVE-2017-0358 fix" \
-                "$file" \
-                "ntfs-3g --version 2>&1 | head -1
-searchsploit ntfs-3g" ;;
+            oldver "ntfs-3g $v: CVE-2017-0358" ;;
     esac
     return 0
 }
@@ -2250,6 +2234,23 @@ elf_notes() {
             "$(printf '%s\n' "$strs" | grep -xE 'strcpy|strcat|sprintf|gets|scanf|__isoc99_scanf|vsprintf' | sort -u | tr '\n' ' ')" \
             "$(printf '%s\n' "$strs" | grep -q '__stack_chk_fail' || printf ' and has no stack protector')"
     fi
+    local ex=0 ap n=0
+    printf '%s\n' "$strs" | grep -qxE 'system|popen|execl|execle|execlp|execv|execve|execvp|execvpe|posix_spawn|posix_spawnp|dlopen' && ex=1
+    # absolute paths named inside the program that you can create or change
+    while IFS= read -r ap; do
+        [ -n "$ap" ] || continue
+        case "$ap" in
+            /lib/*|/lib32/*|/lib64/*|/usr/*|/proc/*|/dev/*|/sys/*|/bin/*|/sbin/*|/etc/ld.so*|*%*|*/|"$f") continue ;;
+        esac
+        [ -d "$ap" ] && continue
+        r=$(why_writable "$ap") || continue
+        if [ "$ex" -eq 1 ]; then
+            printf 'uses the path %s: %s\n    it also calls system()/exec*(): if this is what it runs or loads, your file runs with its rights\n' "$ap" "$r"
+        else
+            printf 'opens the path %s: %s\n' "$ap" "$r"
+        fi
+        n=$((n + 1)); [ "$n" -ge 4 ] && break
+    done <<< "$(printf '%s\n' "$strs" | grep -oE '/[A-Za-z0-9_.@+-]+(/[A-Za-z0-9_.@+-]+)+' | awk '!s[$0]++' | head -40)"
     if printf '%s\n' "$strs" | grep -qxE 'system|popen|execlp|execvp|execvpe'; then
         # every string that starts with a word found through PATH is a command it may run
         cmds=$(printf '%s\n' "$strs" | grep -E '^[a-z][a-z0-9_.+-]{1,24}( |$)' | grep -vE '^(lib|ld-|GLIBC|GCC|crt|main|stdin|stdout|stderr|exit|free|read|write|open|close|printf|puts|system|popen|setuid|setgid)' \
@@ -2399,7 +2400,7 @@ $gm"
     #    screen-4.5.0 used to be dropped silently. Score three signals.
     stripped=$(strip_version "$b")
     ver=$(name_version "$b")
-    signals=""; n=0
+    signals=""; n=0; cpath=""
 
     if [ -z "$pkg" ]; then
         signals="NO-PACKAGE"; n=$((n + 1))
@@ -2416,7 +2417,8 @@ $gm"
             [ -z "$pkg" ] && { signals="${signals:+$signals, }UNUSUAL-LOCATION"; n=$((n + 1)); } ;;
     esac
 
-    if [ "$n" -eq 0 ]; then
+    # a versioned file name is normal for packaged helpers (libfoo-1.2/helper)
+    if [ "$n" -eq 0 ] || { [ -n "$pkg" ] && [ "$signals" = VERSION-IN-NAME ]; }; then
         UNTRIAGED="${UNTRIAGED}${file}  [pkg: ${pkg:-none}]
 "
         return
@@ -2433,10 +2435,15 @@ $gm"
     notes=$(elf_notes "$file" 2>/dev/null)
     if [ -n "$notes" ]; then
         case "$notes" in
-            *"library"*) sev=CRIT ;;
+            *"library"*|*"uses the path "*) sev=CRIT ;;
             *) [ "$sev" = MED ] && sev=HIGH ;;
         esac
     fi
+    ctitle="$kind $b is not a stock binary, runs as $ident"
+    case "$notes" in *"uses the path "*)
+        cpath=$(printf '%s\n' "$notes" | sed -n 's/^uses the path \([^:]*\):.*/\1/p' | head -1)
+        ctitle="$kind $b (custom, runs as $ident) uses $cpath, which you control" ;;
+    esac
     # root-owned, not from a package: that alone makes it the first thing to look at
     if [ "$kind" = SUID ] && [ "$ident" = root ] && [ -z "$pkg" ] && [ "$sev" = MED ]; then sev=HIGH; fi
     xnote="you can execute it"
@@ -2450,6 +2457,9 @@ $gm"
 
     cmd="ls -l $file
 strings $file | head -60"
+    [ -n "$cpath" ] && case "$notes" in *"uses the path "*) cmd="ls -l $file
+strings $file | grep -nE '^/|system|exec|popen'
+ls -ld $cpath $(dirname "$cpath")" ;; esac
     [ -n "$ver" ] && cmd="$cmd
 searchsploit ${stripped} $ver"
     if [ -n "$sfuncs" ]; then
@@ -2458,7 +2468,7 @@ searchsploit ${stripped} $ver"
 $(recipe_for "$file" "$stripped" "$(realize "$(get_suid_exploit "$stripped")")")"
     fi
 
-    add_finding "$sev" "$kind $b is not a stock binary, runs as $ident" \
+    add_finding "$sev" "$ctitle" \
         "$(ls -l "$file" 2>/dev/null || printf '%s' "$file")
 signals: $signals
 $xnote${gm:+
@@ -2480,7 +2490,8 @@ while IFS= read -r entry; do
 done <<< "$SGID_CACHE"
 
 # SUID owned by a non-root user = lateral movement, grouped into one finding
-SUID_LATERAL=$(echo "$SUID_CACHE" | awk -v me="$ME" '$3!="root" && $3!=me && NF>0 {print $3":"$4"  "$NF}')
+SUID_LATERAL=$(echo "$SUID_CACHE" | awk -v me="$ME" '$3!="root" && $3!=me && NF>0 {print $3":"$4"  "$NF}' | while IFS= read -r sl; do
+    is_packaged "${sl##* }" || printf '%s\n' "$sl"; done)
 if [ -n "$SUID_LATERAL" ]; then
     add_finding MED "SUID binaries owned by other users (lateral movement)" \
         "$(printf '%s\n' "$SUID_LATERAL" | cap_list 10)" ""
@@ -3403,7 +3414,7 @@ process comes back for them (compare timestamps, or re-run with --watch) that is
     fi
 
     ROOT_IN_TMP=$(timeout 10 find /tmp /var/tmp /dev/shm -xdev -maxdepth 2 -user root -type f -mmin -1440 \
-        -not -path '*/systemd-private-*' -not -path '*/snap*' -not -path '*/.X11-unix/*' \
+        -not -path '*/systemd-private-*' -not -path '*/snap*' -not -path '*/.X11-unix/*' -not -name '.X*-lock' \
         -exec ls -ld {} + 2>/dev/null | head -15)
     if [ -n "$ROOT_IN_TMP" ]; then
         add_finding INFO "Root-owned files written to /tmp in the last 24h" \
@@ -3428,7 +3439,7 @@ CHK_CRON=$(grep -rlsE 'chkrootkit' /etc/crontab /etc/cron.d /etc/cron.hourly /et
 # from matching its own pattern).
 CHK_OUT=$(timeout 10 find "$HOME" /tmp /var/tmp /opt /srv /var/log -xdev -maxdepth 3 -type f \
     -size -300k -readable 2>/dev/null | head -400 | tr '\n' '\0' \
-    | xargs -0 -r grep -lsI -m1 -E 'ROOTDIR[ ]is|Checking `(amd|chsh|cron)' 2>/dev/null | head -5)
+    | xargs -0 -r grep -lsI -m1 -E '^ROOTDIR[ ]is `|^Checking `(amd|chsh|cron)'"'"'\.\.\.' 2>/dev/null | head -5)
 if [ -n "$CHK_BIN" ] || [ -n "$CHK_CRON" ] || [ -n "$CHK_OUT" ]; then
     CHK_VER=""
     if [ -n "$CHK_BIN" ] && [ -r "$CHK_BIN" ]; then
@@ -3776,7 +3787,7 @@ if [ "$IS_ROOT" -eq 0 ]; then
         prod_cfg "$f" "phpMyAdmin" 'dbpass|dbuser|controlpass|controluser|blowfish_secret' "phpMyAdmin's control user for the database server."
     done
     for f in /etc/postfix/sasl_passwd /etc/exim4/passwd.client /etc/msmtprc /etc/ssmtp/ssmtp.conf /etc/mail.rc; do
-        prod_cfg "$f" "Mail relay" '.' "Login for the outgoing mail relay, often a real mailbox or domain account."
+        prod_cfg "$f" "Mail relay" 'pass|auth|user|login|^[^#[:space:]]+[[:space:]]*:[^:]+:' "Login for the outgoing mail relay, often a real mailbox or domain account."
     done
     for f in /etc/nslcd.conf /etc/ldap.conf /etc/ldap/ldap.conf /etc/pam_ldap.conf /etc/sssd/sssd.conf /etc/openldap/ldap.conf; do
         prod_cfg "$f" "LDAP client" 'bindpw|bindpasswd|binddn|rootbinddn|ldap_default_authtok|ldap_default_bind_dn|^[[:space:]]*(uri|base)[[:space:]]' "The directory bind account. It can usually read every user, and is often a reused or privileged account."
@@ -4011,6 +4022,7 @@ SELF_NAME=$(basename "$0")
 RX_CRIT=""; RX_HIGH=""; RX_MED=""
 CUSTOM_ROOT_SCRIPTS=""; CRS_N=0
 RX_SEEN=" "
+HANDOVER=" "; HANDOVER_L=""
 SCANNED=" "
 SCAN_N=0
 
@@ -4063,9 +4075,25 @@ nonroot_owner() {
     rx_row MED "$f" "owned by '$o', not by root: whoever controls that account controls what root runs here" "$2"
 }
 
+# line_other_user LINE -> prints the account when the line starts its command
+# as someone other than root (su user -c, sudo -u, runuser, --chuid ...).
+line_other_user() {
+    local l u=""
+    case "$1" in *su*|*runuser*|*chuid*|*reuid*|*gosu*|*setuidgid*) ;; *) return 1 ;; esac
+    l=$(printf '%s' "$1" | sed -E "s/\"[^\"]*\"/ Q /g; s/'[^']*'/ Q /g")
+    u=$(printf '%s\n' "$l" | sed -nE 's/.*(sudo|runuser)[^|;&]*[[:space:]](-u|--user)[[:space:]=]*([A-Za-z0-9_.-]+).*/\3/p; s/.*--(chuid|reuid|user)[[:space:]=]+([A-Za-z0-9_.-]+).*/\2/p; s/.*(^|[[:space:];&|\/])(gosu|su-exec|setuidgid)[[:space:]]+([A-Za-z0-9_.-]+).*/\3/p' | head -1)
+    if [ -z "$u" ]; then
+        u=$(printf '%s\n' "$l" | sed -nE 's/.*(^|[[:space:];&|\/])(su|runuser)[[:space:]]+(.*)/\3/p' | head -1 \
+            | sed -E 's/[|;&].*//; s/(^|[[:space:]])-(c|s|g|G|w)[[:space:]]*[^[:space:]]+/ /g; s/(^|[[:space:]])--(command|shell)[[:space:]=]+[^[:space:]]+/ /g; s/(^|[[:space:]])-[A-Za-z-]*//g' \
+            | awk '{print $1}')
+    fi
+    case "$u" in ''|root|0|Q|'$'*) return 1 ;; esac
+    printf '%s' "$u"
+}
+
 # scan_script FILE SOURCE DEPTH — follow what a root-run script uses
 scan_script() {
-    local s="$1" src="$2" depth="$3" p line r sz
+    local s="$1" src="$2" depth="$3" p line r sz stock=0 ou
     [ "$SCAN_N" -lt 200 ] || return
     case "$SCANNED" in *" $s "*) return ;; esac
     [ "$s" = "$SELF_PATH" ] && return
@@ -4075,6 +4103,7 @@ scan_script() {
     [ "$sz" -lt 262144 ] 2>/dev/null || return
     grep -Iq . "$s" 2>/dev/null || return
     SCANNED="${SCANNED}$s "; SCAN_N=$((SCAN_N + 1))
+    case "$s" in /etc/*) is_packaged "$s" && stock=1 ;; esac
     if [ "$depth" -eq 1 ] && [ "$CRS_N" -lt 5 ]; then
         case "$src$s" in "sudo rule"*|"doas rule"*|"configuration root reads"*|*/etc/profile*|*/etc/bash.bashrc|*/etc/zsh/*|*/root/.*) ;; *)
             case "$s" in /etc/init.d/*|/etc/cron.daily/*|/etc/cron.weekly/*|/etc/cron.monthly/*|/etc/cron.hourly/*|/etc/profile*|/etc/bash.bashrc|/etc/update-motd.d/*|/etc/network/*|/etc/zsh/*|/etc/ppp/*|/etc/NetworkManager/*) crs_pk=1 ;; *) crs_pk=0 ;; esac
@@ -4104,6 +4133,19 @@ $(printf '%s\n' "$crs" | sed 's/^/  /')
             continue
         fi
         line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//' | cut -c1-160)
+        # started as another account: not something root runs
+        if ou=$(line_other_user "$line"); then
+            [ "$ou" = "$ME" ] || [ ! -f "$p" ] || case "$HANDOVER" in *" $p "*) ;; *)
+                HANDOVER="${HANDOVER}$p "
+                HANDOVER_L="${HANDOVER_L}$p   (root starts it as $ou in $s)
+" ;; esac
+            continue
+        fi
+        # a distribution's own script: only what it runs matters, not every file it touches
+        if [ "$stock" -eq 1 ] && ! line_runs "$line" "$p"; then
+            case "$line" in rm\ *|*' rm '*|*mount*|*mkdir*|*touch*|*'[ -'*|*'test -'*|*'>'*|*chmod*|*chown*) continue ;; esac
+            [ -d "$p" ] && continue
+        fi
         case "$p" in
             /tmp/*|/var/tmp/*|/dev/shm/*)
                 # A fixed name in a world-writable directory: whoever creates it first owns it.
@@ -4134,7 +4176,8 @@ $(printf '%s\n' "$crs" | sed 's/^/  /')
             dir_children "$p" "$line" "$s ($src): $line"
         elif [ -f "$p" ]; then
             nonroot_owner "$p" "$s ($src): $line" c
-            [ "$depth" -lt 3 ] && scan_script "$p" "used by $s" $((depth + 1))
+            # follow only what is run or sourced; a file that is merely read is data
+            [ "$depth" -lt 3 ] && { line_runs "$line" "$p" || is_execish "$p"; } && scan_script "$p" "used by $s" $((depth + 1))
         fi
     done < <(awk "$ABS_AWK" "$s" 2>/dev/null | head -150)
 }
@@ -4146,6 +4189,7 @@ if [ "$IS_ROOT" -eq 0 ]; then
     while IFS=$'\t' read -r p kind src; do
         [ -n "$p" ] || continue
         case "$p" in /dev/*|/proc/*|/sys/*|/dev|/proc|/sys|/|/tmp|/var/tmp) continue ;; esac
+        line_other_user "$src" >/dev/null && continue
         # sockets are judged as sockets further down, not as files
         if [ -S "$p" ]; then
             [ -w "$p" ] && SOCKS_EXTRA="${SOCKS_EXTRA}$p
@@ -4178,6 +4222,7 @@ if [ "$IS_ROOT" -eq 0 ]; then
         [ -n "$p" ] || continue
         case "$p" in /dev/*|/proc/*|/sys/*|/dev|/proc|/sys|/|/tmp|/var/tmp) continue ;; esac
         case "$RX_SEEN" in *" $p "*) continue ;; esac
+        line_other_user "$src" >/dev/null && continue
         if [ -d "$p" ]; then
             [ -w "$p" ] || dir_children "$p" "$src" "$src"
         elif [ -f "$p" ] && [ ! -S "$p" ]; then
@@ -4202,6 +4247,9 @@ Read the job: a file it copies, chowns, archives or parses from here is input yo
         add_finding MED "Root-run files owned by other accounts, and fixed /tmp paths used by root" \
             "$(printf '%s' "$RX_MED" | head -45)" ""
     fi
+
+    [ -n "$HANDOVER_L" ] && add_finding INFO "Programs root starts as another account (they run as that account, not as root)" \
+        "$(printf '%s' "$HANDOVER_L" | cap_list 6)" ""
 
     # Drop-in directories of root units: a new *.conf there overrides the unit.
     UNIT_DROPINS=""
@@ -4322,7 +4370,7 @@ fi
 # lets you talk to whatever listens on it, with that process's rights.
 if [ "$IS_ROOT" -eq 0 ]; then
     SOCKS=$(timeout 25 find / /run /tmp /var/tmp /dev/shm -xdev -type s -writable ! -user "$ME" 2>/dev/null \
-        | grep -vE '^/run/(systemd|dbus|udev|user|uuidd|avahi-daemon|nscd|lvm|pcscd|chrony|irqbalance)/|^/run/(acpid\.socket|rpcbind\.sock|snapd\.socket|snapd-snap\.socket|sdp|cups/cups\.sock)$|^/dev/log$|^/tmp/\.(X11|ICE|XIM|font)-unix/|^/snap/|^/proc/|^/(var/)?run/docker\.sock$|^/var/run/docker/docker\.sock$' \
+        | grep -vE '^/run/(systemd|dbus|udev|user|uuidd|avahi-daemon|nscd|lvm|pcscd|chrony|irqbalance)/|^/run/(acpid\.socket|rpcbind\.sock|snapd\.socket|snapd-snap\.socket|sdp|cups/cups\.sock|minissdpd\.sock|NetworkManager/private[a-z-]*|wpa_supplicant/.*|gdm3?/.*|lightdm/.*|sendsigs\.omit\.d/.*|mcelog-client|dmeventd-(client|server)|rpc_pipefs/.*|initctl|irqbalance.*\.sock|multipathd?\.socket|iscsid\.socket|vmware/.*|ModemManager/.*|bluetooth/.*|pulse/.*)$|^/dev/log$|^/tmp/\.(X11|ICE|XIM|font)-unix/|^/snap/|^/proc/|^/(var/)?run/docker\.sock$|^/var/run/docker/docker\.sock$' \
         | sort -u | head -40)
     SOCKS=$( { printf '%s\n' "$SOCKS"; printf '%s' "$SOCKS_EXTRA"
         for sk in /run/containerd/containerd.sock /run/crio/crio.sock /run/podman/podman.sock /var/lib/lxd/unix.socket \
@@ -4396,7 +4444,7 @@ ps -eo user,pid,args | grep -F '$(basename "$sk")'"
                         fi ;;
                 esac ;;
         esac
-    done <<< "$SOCKS"
+    done <<< "$(printf '%s\n' "$SOCKS" | grep -vE '^/(var/)?run/(minissdpd\.sock|NetworkManager/private[a-z-]*)$')"
 
     # Abstract-namespace sockets have no file permissions at all.
     ABS_SOCKS=$(awk '{print $NF}' /proc/net/unix 2>/dev/null | grep '^@' \
@@ -4658,6 +4706,7 @@ cat /proc/partitions"
             case "$fsrc" in '#'*|'') continue ;; esac
             case ",$fopts," in
                 *,user,*|*,users,*|*,owner,*|*,group,*)
+                    case "$fsrc$fmp,$fopts," in *,suid,*|*,dev,*) ;; /dev/sr*|/dev/cdrom*|/dev/fd[0-9]*|/dev/dvd*|*floppy*|*cdrom*) continue ;; esac
                     fnote=""
                     case ",$fopts," in *,suid,*|*,dev,*) fnote="  <- explicit suid/dev: setuid files and device nodes inside are honoured"; FSTAB_SEV=HIGH ;; esac
                     case "$fsrc" in /*)
@@ -5250,14 +5299,14 @@ if [ "$IS_ROOT" -eq 0 ]; then
     for rb in /usr/bin/runc /usr/sbin/runc /usr/local/bin/runc /usr/local/sbin/runc; do
         [ -x "$rb" ] || continue
         v=$("$rb" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-        [ -n "$v" ] && ver_lt "$v" "1.1.12" && vnote "runc $v < 1.1.12 ($rb): CVE-2024-21626 (container escape through a leaked file descriptor)"
+        [ -n "$v" ] && ver_lt "$v" "1.1.12" && oldver "runc $v < 1.1.12 ($rb): CVE-2024-21626 (container escape through a leaked file descriptor)"
         break
     done
     if [ -r /usr/lib/snapd/info ]; then
         v=$(grep -oE 'VERSION=[0-9.]+' /usr/lib/snapd/info 2>/dev/null | cut -d= -f2)
         if [ -n "$v" ]; then
-            ver_lt "$v" "2.54.3" && vnote "snapd $v < 2.54.3: CVE-2021-44731 (snap-confine race, local root)"
-            ver_lt "$v" "2.57.6" && ! ver_lt "$v" "2.54.3" && vnote "snapd $v < 2.57.6: CVE-2022-3328 (snap-confine must_mkdir_and_open race)"
+            ver_lt "$v" "2.54.3" && oldver "snapd $v < 2.54.3: CVE-2021-44731 (snap-confine race, local root)"
+            ver_lt "$v" "2.57.6" && ! ver_lt "$v" "2.54.3" && oldver "snapd $v < 2.57.6: CVE-2022-3328 (snap-confine must_mkdir_and_open race)"
         fi
     fi
     for sc in /usr/lib/snapd/snap-confine /usr/libexec/snapd/snap-confine; do
@@ -5292,9 +5341,11 @@ if [ "$IS_ROOT" -eq 0 ]; then
         osv=$(grep -E '^(ID|VERSION_ID)=' /etc/os-release 2>/dev/null | tr -d '"' | tr '\n' ' ')
         case "$osv" in
             *"ID=ubuntu"*"VERSION_ID=14."*|*"ID=ubuntu"*"VERSION_ID=16."*|*"ID=ubuntu"*"VERSION_ID=18."*|*"ID=debian"*"VERSION_ID=8"*|*"ID=debian"*"VERSION_ID=9"*|*"ID=centos"*"VERSION_ID=6"*|*"ID=centos"*"VERSION_ID=7"*)
-                vnote "end-of-life release ($osv): kernel $(uname -r) and base packages have unpatched local-root bugs; check searchsploit / linux-exploit-suggester" ;;
+                oldver "end-of-life release ($osv), kernel $(uname -r)" ;;
         esac
     fi
+    [ -n "$OLDVER" ] && add_finding INFO "Old versions with public exploits (last resort, version string only)" \
+        "$(printf '%s' "$OLDVER" | grep -v '^$' | sort -u | cut -c1-110 | sed 's/^/  /')" ""
     [ -n "$VULN" ] && add_finding HIGH "Installed software in a known-vulnerable version range" \
         "$(printf '%s' "$VULN" | grep -v '^$' | sed 's/^/  /')
 Compared by version string only. Distributions backport fixes without changing it, so confirm
@@ -5435,7 +5486,7 @@ if [ "$IS_ROOT" -eq 0 ]; then
     # shellcheck disable=SC2086
     OG=$(timeout 15 find /etc /opt /srv /var/www /usr/local /home /boot /var/backups /mnt $EXTRA_ROOTS -xdev -maxdepth 5 \( -type f -o -type d \) \
         ! -group root ! -perm -o+r -perm -g+r ! -path '*/.cache/*' ! -path '*/node_modules/*' -printf '%g\t%M %u:%g %p\n' 2>/dev/null \
-        | grep -vE "^($MYG_RE|shadow|adm|ssl-cert|mail|utmp|tty|disk|crontab|messagebus|systemd-journal|systemd-network|systemd-resolve|polkitd|_ssh|ssh|syslog|lp|dip|root|nogroup|[0-9]+)	" \
+        | grep -vE "^($MYG_RE|shadow|adm|ssl-cert|mail|utmp|tty|disk|crontab|messagebus|systemd-journal|systemd-network|systemd-resolve|polkitd|_ssh|ssh|syslog|lp|dip|root|nogroup|daemon|Debian-exim|postfix|postdrop|bind|ntp|mlocate|plocate|lpadmin|sasl|[0-9]+)	" \
         | awk -F'\t' '{ c[$1]++; if (c[$1] <= 3) print }' | head -24)
     if [ -n "$OG" ]; then
         OG_OUT=""
@@ -5527,7 +5578,8 @@ fi
 BACKUPS=$(timeout 20 find /opt /srv /tmp /var/backups /backup /backups /home -maxdepth 4 \
     -type f -size +0c \( -name "*.zip" -o -name "*.tar*" -o -name "*.gz" -o -name "*.bz2" \
     -o -name "*.bak" -o -name "*.old" -o -name "*.backup" -o -name "*.sql" \
-    -o -name "*.db" -o -name "*.sqlite" -o -name "*.kdbx" \) -readable 2>/dev/null | head -20)
+    -o -name "*.db" -o -name "*.sqlite" -o -name "*.kdbx" \) -readable 2>/dev/null \
+    | grep -vE '^/var/backups/(dpkg\.|apt\.extended_states|alternatives\.tar)|^/tmp/gtfo\.' | head -20)
 if [ -n "$BACKUPS" ]; then
     DETAIL=""
     while IFS= read -r bf; do
@@ -5752,7 +5804,7 @@ docker -H tcp://127.0.0.1:$port ps" ;;
         631) psev=INFO; pwhy="CUPS web interface. The scheduler runs as root; members of lpadmin can reconfigure it." ;;
         25|587) psev=INFO ;;
     esac
-    [ "$puid" = 0 ] && [ "$psev" = INFO ] && psev=MED
+    [ "$puid" = 0 ] && [ "$psev" = INFO ] && case "$port" in 25|587|631) ;; *) psev=MED ;; esac
     if [ "$PORT_N" -ge 12 ]; then
         PORT_REST="${PORT_REST}$port  ${pname:-unknown}  owner: $pown
 "
@@ -5776,7 +5828,7 @@ fi
 # ======================= RECENTLY MODIFIED =========================
 RECENT=$(timeout 20 find /opt /srv /home /var/www /usr/local /tmp -mmin -4320 -type f \
     -not -path "*/.cache/*" -not -path "*/.git/*" -not -path "*/node_modules/*" \
-    2>/dev/null | head -15)
+    -not -path '/tmp/gtfo.*' -not -name '.X*-lock' -not -name "$SELF_NAME" -not -name '*.pid' 2>/dev/null | head -15)
 [ -n "$RECENT" ] && add_finding INFO "Recently modified files (last 3 days)" \
     "$(echo "$RECENT" | cap_list 10)" ""
 
@@ -5835,8 +5887,8 @@ done < <(sort -t'|' -k1,1n -k3,3 "$FINDINGS")
 
 # ---------------- copy-paste block: commands only ----------------
 HAS_CMDS=$(while IFS='|' read -r n sev t64 d64 c64; do
-    [ -n "$(_unb64 "$c64")" ] && echo x
-done < <(sort -t'|' -k1,1n "$FINDINGS") | head -1)
+    [ -n "$(_unb64 "$c64")" ] && { echo x; break; }
+done < "$FINDINGS")
 
 if [ -n "$HAS_CMDS" ]; then
     echo ""
